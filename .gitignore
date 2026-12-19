@@ -1,0 +1,5 @@
+/target/
+*.res
+*.pdb
+*.exe
+!assets/**

@@ -1,0 +1,101 @@
+use std::env;
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+
+use super::WinError;
+
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const VALUE_NAME: &str = "DualZoom";
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` fue abierto por `RegOpenKeyExW` y solo se cierra una vez.
+            unsafe {
+                RegCloseKey(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn open_run_key(access: u32) -> Result<RegKeyGuard, WinError> {
+    let subkey = to_wide_nul(RUN_SUBKEY);
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: `HKEY_CURRENT_USER` es una clave predefinida válida y `subkey` termina en nulo.
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, access, &mut hkey) };
+    if status != ERROR_SUCCESS {
+        return Err(WinError::from_code("RegOpenKeyExW(HKCU\\...\\Run)", status));
+    }
+    Ok(RegKeyGuard(hkey))
+}
+
+/// Comprueba si existe la entrada `"DualZoom"` en `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn is_enabled() -> bool {
+    let Ok(key) = open_run_key(KEY_READ) else {
+        return false;
+    };
+    let name = to_wide_nul(VALUE_NAME);
+    let mut reg_type = 0u32;
+    let mut data_len = 0u32;
+    // SAFETY: Consulta solo existencia y longitud (`lpdata = null`).
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            name.as_ptr(),
+            ptr::null(),
+            &mut reg_type,
+            ptr::null_mut(),
+            &mut data_len,
+        )
+    };
+    status == ERROR_SUCCESS && reg_type == REG_SZ && data_len > 2
+}
+
+/// Crea o elimina la entrada de autoinicio por usuario apuntando al ejecutable actual con `--minimized`.
+pub fn set_enabled(enabled: bool) -> Result<(), WinError> {
+    let key = open_run_key(KEY_WRITE)?;
+    let name = to_wide_nul(VALUE_NAME);
+
+    if enabled {
+        let exe_path = env::current_exe()
+            .map_err(|_| WinError::from_code("env::current_exe", 2))?;
+        let command = format!("\"{}\" --minimized", exe_path.display());
+        let wide_cmd = to_wide_nul(&command);
+        let byte_len = (wide_cmd.len() * size_of::<u16>()) as u32;
+
+        // SAFETY: `wide_cmd` es UTF-16 terminado en nulo y `byte_len` refleja su tamaño exacto en bytes.
+        let status = unsafe {
+            RegSetValueExW(
+                key.0,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                wide_cmd.as_ptr() as *const u8,
+                byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(WinError::from_code("RegSetValueExW(Run\\DualZoom)", status));
+        }
+    } else {
+        // SAFETY: `key.0` está abierto con `KEY_WRITE` y `name` es UTF-16 terminado en nulo.
+        let status = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
+        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+            return Err(WinError::from_code("RegDeleteValueW(Run\\DualZoom)", status));
+        }
+    }
+
+    Ok(())
+}

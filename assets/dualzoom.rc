@@ -1,0 +1,38 @@
+#pragma code_page(65001)
+
+1 ICON "icons/app.ico"
+2 ICON "icons/tray_light.ico"
+3 ICON "icons/tray_dark.ico"
+4 ICON "icons/tray_light_paused.ico"
+5 ICON "icons/tray_dark_paused.ico"
+
+1 24 "dualzoom.manifest"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "billorean"
+            VALUE "FileDescription", "DualZoom - Trackpad pinch-to-zoom for your mouse"
+            VALUE "FileVersion", "1.0.0-rc.1"
+            VALUE "InternalName", "dualzoom"
+            VALUE "LegalCopyright", "Copyright (C) 2026 billorean (GPL-3.0-or-later)"
+            VALUE "OriginalFilename", "dualzoom.exe"
+            VALUE "ProductName", "DualZoom"
+            VALUE "ProductVersion", "1.0.0-rc.1"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

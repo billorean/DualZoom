@@ -1,0 +1,251 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cli;
+mod core;
+mod platform;
+
+use std::env;
+use std::process::ExitCode;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use cli::{CliCommand, RunOptions};
+#[cfg(target_os = "windows")]
+use platform::windows::{
+    WinError, autostart, diagnose, dpi,
+    instance::{InstanceAcquire, SingleInstance},
+    paths, settings_window,
+    tray::TrayHost,
+};
+
+static ABORT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+fn main() -> ExitCode {
+    let command = match cli::parse_args(env::args().skip(1)) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            attach_parent_console_if_needed();
+            eprintln!("{err}\n");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match command {
+        CliCommand::Help => {
+            attach_parent_console_if_needed();
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        CliCommand::Version => {
+            attach_parent_console_if_needed();
+            println!(
+                "DualZoom {} — Trackpad pinch-to-zoom for your mouse",
+                env!("CARGO_PKG_VERSION")
+            );
+            ExitCode::SUCCESS
+        }
+        CliCommand::Diagnose => {
+            attach_parent_console_if_needed();
+            #[cfg(target_os = "windows")]
+            {
+                diagnose::run()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                eprintln!("DualZoom solo está implementado para Windows.");
+                ExitCode::FAILURE
+            }
+        }
+        CliCommand::Run(opts) => {
+            if opts.verbose {
+                attach_parent_console_if_needed();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                run_windows(opts)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = opts;
+                eprintln!("DualZoom solo está implementado para Windows.");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+/// Cuando el binario se compila con `windows_subsystem = "windows"`, adjunta la consola padre
+/// (PowerShell/CMD) solo para flags CLI (`--diagnose`, `--help`, `--version`, `--verbose`).
+fn attach_parent_console_if_needed() {
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: `ATTACH_PARENT_PROCESS` es una constante válida de Win32; si no hay consola
+        // padre (p. ej. iniciado desde Explorador), devuelve 0 de forma inofensiva.
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows(opts: RunOptions) -> ExitCode {
+    if opts.verbose {
+        let _ = install_ctrl_handler();
+    }
+
+    if let Err(err) = dpi::enable_per_monitor_v2() {
+        eprintln!("Error al activar PerMonitorV2: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let _single_instance = match SingleInstance::acquire_default() {
+        Ok(InstanceAcquire::Acquired(guard)) => guard,
+        Ok(InstanceAcquire::AlreadyRunning) => {
+            if opts.verbose {
+                eprintln!("DualZoom ya está en ejecución.");
+            }
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("Error al adquirir el bloqueo de instancia única: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let loaded = match paths::load_or_create_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, IsDialogMessageW, MSG, TranslateMessage,
+    };
+
+    // SAFETY: `GetCurrentThreadId` no tiene precondiciones.
+    let tid = unsafe { GetCurrentThreadId() };
+    MAIN_THREAD_ID.store(tid, Ordering::Release);
+
+    let host = match TrayHost::start(loaded.config.clone(), opts.backend_override, opts.verbose) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("Error iniciando DualZoom: {err}");
+            MAIN_THREAD_ID.store(0, Ordering::Release);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if opts.verbose {
+        println!(
+            "=== DualZoom {} — Trackpad pinch-to-zoom for your mouse ===",
+            env!("CARGO_PKG_VERSION")
+        );
+        println!("Config:      {}", loaded.path.display());
+        println!("Idioma:      {}", host.active_lang().code());
+        println!("Backend:     {}", host.active_backend());
+        println!(
+            "Disparador:  {} | sensitivity={:.2} | smoothing_ms={} | timeout_ms={}",
+            loaded.config.trigger,
+            loaded.config.sensitivity,
+            loaded.config.smoothing_ms,
+            loaded.config.gesture_timeout_ms
+        );
+        println!("Autoinicio:  {}", autostart::is_enabled());
+        println!("Minimizado:  {}", opts.minimized);
+    }
+
+    let mut msg = MSG {
+        hwnd: ptr::null_mut(),
+        message: 0,
+        wParam: 0,
+        lParam: 0,
+        time: 0,
+        pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
+    };
+
+    while !ABORT_REQUESTED.load(Ordering::Acquire) {
+        // SAFETY: `msg` es un puntero válido; `GetMessageW` duerme con 0% CPU entre mensajes
+        // y despacha los callbacks de bandeja, `WM_HOTKEY`, sesión y `WH_MOUSE_LL`.
+        let status = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+        if status <= 0 {
+            if status < 0 {
+                eprintln!("Error en GetMessageW: {}", WinError::last("GetMessageW"));
+            }
+            break;
+        }
+        let dlg_hwnd = settings_window::active_hwnd();
+        if !dlg_hwnd.is_null() {
+            // SAFETY: Permite navegación nativa con Tab, Enter y Esc cuando la ventana de
+            // configuración está abierta.
+            if unsafe { IsDialogMessageW(dlg_hwnd, &msg) } != 0 {
+                continue;
+            }
+        }
+        // SAFETY: `msg` proviene directamente de `GetMessageW`.
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    MAIN_THREAD_ID.store(0, Ordering::Release);
+    drop(host);
+    ExitCode::SUCCESS
+}
+
+#[cfg(target_os = "windows")]
+fn install_ctrl_handler() -> Result<(), WinError> {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+
+    unsafe extern "system" fn handler(ctrl_type: u32) -> i32 {
+        match ctrl_type {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT => {
+                ABORT_REQUESTED.store(true, Ordering::Release);
+                let tid = MAIN_THREAD_ID.load(Ordering::Acquire);
+                if tid != 0 {
+                    // SAFETY: `PostThreadMessageW` es thread-safe para despertar `GetMessageW` con `WM_QUIT`.
+                    unsafe {
+                        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                    }
+                }
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    // SAFETY: `handler` tiene convención `"system"` y solo accede a atómicos y `PostThreadMessageW`.
+    let ok = unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
+    if ok == 0 {
+        return Err(WinError::last("SetConsoleCtrlHandler"));
+    }
+    Ok(())
+}
+
+fn print_usage() {
+    println!(
+        "DualZoom {} — Trackpad pinch-to-zoom for your mouse\n\
+         \n\
+         Uso:\n\
+         \x20 dualzoom [opciones]\n\
+         \n\
+         Opciones:\n\
+         \x20 --minimized                    Inicia discretamente en la bandeja del sistema\n\
+         \x20 --diagnose                     Muestra diagnóstico de entorno, DPI y config.ini\n\
+         \x20 --backend <auto|touchpad|touch>\n\
+         \x20                                Sobreescribe temporalmente el motor de inyección\n\
+         \x20 --verbose, -v                  Muestra trazas de eventos del worker en consola\n\
+         \x20 --version, -V                  Muestra la versión\n\
+         \x20 --help, -h                     Muestra esta ayuda",
+        env!("CARGO_PKG_VERSION")
+    );
+}
