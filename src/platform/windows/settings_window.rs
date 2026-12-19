@@ -10,20 +10,24 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetFocus, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    ES_AUTOHSCROLL, GWLP_USERDATA, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IDOK, IsWindow, LoadCursorW,
-    MB_ICONWARNING, MB_OK, MessageBoxW, MoveWindow, RegisterClassExW, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED,
-    WM_NCDESTROY, WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE, GWLP_USERDATA, GetDlgCtrlID, GetDlgItem,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDCANCEL, IDOK, IsDialogMessageW, IsWindow, LoadCursorW, MB_ICONWARNING, MB_OK, MSG,
+    MessageBoxW, MoveWindow, RegisterClassExW, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_KEYDOWN, WM_NCDESTROY, WM_SETFONT, WM_SETICON,
+    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-use super::autostart;
 use super::dpi;
+use super::locale;
 use super::paths;
 use super::tray::OwnedIcon;
 use crate::core::config::{BackendSetting, Config, LanguageSetting, ParsedHotkey, TriggerKind};
@@ -72,8 +76,12 @@ const IDC_AUTOSTART: i32 = 210;
 const IDC_BTN_RESET: i32 = 211;
 
 const SS_CENTERIMAGE: u32 = 0x0200;
-const LOGICAL_CLIENT_W: i32 = 460;
-const LOGICAL_CLIENT_H: i32 = 396;
+const BN_CLICKED: usize = 0;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_SETRECT: u32 = 0x00B3;
+const VK_A: WPARAM = 0x41;
+const LOGICAL_CLIENT_W: i32 = 500;
+const LOGICAL_CLIENT_H: i32 = 474;
 const SETTINGS_WND_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -133,10 +141,70 @@ struct SettingsWndState {
     _icon_big: Option<OwnedIcon>,
 }
 
-/// Devuelve el `HWND` de la ventana de configuración si está abierta (para `IsDialogMessageW`).
+struct SaveContext {
+    owner_hwnd: HWND,
+    lang: Lang,
+    fallback_apps: AppFilter,
+    check_updates: bool,
+}
+
+/// Devuelve el `HWND` de la ventana de configuración si está abierta.
 #[inline]
 pub fn active_hwnd() -> HWND {
     ACTIVE_SETTINGS_HWND.load(Ordering::Acquire) as HWND
+}
+
+/// Despacha mensajes de diálogo (`Tab`, `Enter`, `Esc`) y soporte `Ctrl+A` para controles `EDIT`.
+pub fn handle_dialog_message(msg: &MSG) -> bool {
+    let dlg_hwnd = active_hwnd();
+    if dlg_hwnd.is_null() {
+        return false;
+    }
+
+    if msg.message == WM_KEYDOWN && msg.wParam == VK_A {
+        // SAFETY: Consulta de estado de modificadores sin precondiciones de memoria.
+        let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL as i32) as u16) & 0x8000 != 0 };
+        let alt_down = unsafe { (GetAsyncKeyState(VK_MENU as i32) as u16) & 0x8000 != 0 };
+        let shift_down = unsafe { (GetAsyncKeyState(VK_SHIFT as i32) as u16) & 0x8000 != 0 };
+        if ctrl_down && !alt_down && !shift_down {
+            // SAFETY: `GetFocus` devuelve el control hijo activo o nulo.
+            let focused = unsafe { GetFocus() };
+            if !focused.is_null() {
+                let id = unsafe { GetDlgCtrlID(focused) };
+                if matches!(
+                    id,
+                    IDC_SENSITIVITY
+                        | IDC_SMOOTHING
+                        | IDC_TIMEOUT
+                        | IDC_PAUSE_HOTKEY
+                        | IDC_EXCLUDED_APPS
+                ) {
+                    // SAFETY: `focused` es un control `EDIT` válido de esta ventana.
+                    unsafe {
+                        SendMessageW(focused, EM_SETSEL, 0, -1);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
+    // SAFETY: Permite navegación nativa con Tab, Enter y Esc cuando la ventana está abierta.
+    unsafe { IsDialogMessageW(dlg_hwnd, msg) != 0 }
+}
+
+/// Sincroniza el checkbox de autoinicio si el usuario lo cambia desde la bandeja mientras
+/// la ventana de configuración está abierta.
+pub fn sync_external_autostart(enabled: bool) {
+    let hwnd = active_hwnd();
+    if !hwnd.is_null() {
+        // SAFETY: Comprueba validez de `hwnd` en el mismo hilo UI.
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                set_checkbox(hwnd, IDC_AUTOSTART, enabled);
+            }
+        }
+    }
 }
 
 /// Cierra la ventana de configuración si permanece abierta al salir de la aplicación.
@@ -217,7 +285,7 @@ pub fn open_or_focus(owner_hwnd: HWND, current: &Config, lang: Lang) {
     let (pos_x, pos_y) = if let Some(m) = metrics {
         let cx = m.work_rect.left + (m.work_rect.width() - win_w) / 2;
         let cy = m.work_rect.top + (m.work_rect.height() - win_h) / 2;
-        (cx, cy)
+        (cx.max(m.work_rect.left), cy.max(m.work_rect.top))
     } else {
         (160, 160)
     };
@@ -264,7 +332,7 @@ pub fn open_or_focus(owner_hwnd: HWND, current: &Config, lang: Lang) {
     let controls = build_controls(hwnd, hinstance, font.0, strings, scale);
 
     let mut initial_cfg = current.clone();
-    initial_cfg.autostart = autostart::is_enabled();
+    initial_cfg.autostart = super::autostart::is_enabled();
     populate_controls(hwnd, &initial_cfg);
 
     let state = Box::new(SettingsWndState {
@@ -306,9 +374,10 @@ fn build_controls(
     };
 
     let margin = 16;
-    let label_w = 200;
+    let label_w = 224;
     let field_x = margin + label_w + 8;
     let field_w = LOGICAL_CLIENT_W - field_x - margin;
+    let full_w = LOGICAL_CLIENT_W - margin * 2;
     let row_h = 24;
     let step_y = 32;
 
@@ -495,30 +564,33 @@ fn build_controls(
     record(ctrl, field_x, y, field_w, row_h);
     y += step_y;
 
-    // 8. Apps excluidas
-    let lbl = create_label(
+    // 8. Apps excluidas (etiqueta arriba + cuadro multilínea a ancho completo con word wrap)
+    let excl_lbl_h = 20;
+    let excl_edit_h = 80;
+    let lbl = create_label_wrapped(
         hwnd,
         hinstance,
         hfont,
         strings.settings_excluded_apps,
         s(margin),
         s(y),
-        s(label_w),
-        s(row_h),
+        s(full_w),
+        s(excl_lbl_h),
     );
-    record(lbl, margin, y, label_w, row_h);
-    let ctrl = create_edit(
+    record(lbl, margin, y, full_w, excl_lbl_h);
+    y += excl_lbl_h + 2;
+    let ctrl = create_multiline_edit(
         hwnd,
         hinstance,
         hfont,
         IDC_EXCLUDED_APPS,
-        s(field_x),
+        s(margin),
         s(y),
-        s(field_w),
-        s(row_h),
+        s(full_w),
+        s(excl_edit_h),
     );
-    record(ctrl, field_x, y, field_w, row_h);
-    y += step_y;
+    record(ctrl, margin, y, full_w, excl_edit_h);
+    y += excl_edit_h + 12;
 
     // 9. Idioma
     let lbl = create_label(
@@ -652,8 +724,19 @@ fn populate_controls(hwnd: HWND, cfg: &Config) {
     set_checkbox(hwnd, IDC_AUTOSTART, cfg.autostart);
 }
 
-fn handle_save(hwnd: HWND, state: &SettingsWndState) {
-    let strings = Strings::for_lang(state.lang);
+fn focus_control(parent: HWND, id: i32) {
+    // SAFETY: `GetDlgItem` devuelve el HWND del hijo o nulo.
+    let ctrl = unsafe { GetDlgItem(parent, id) };
+    if !ctrl.is_null() {
+        // SAFETY: `ctrl` pertenece a la ventana de configuración activa.
+        unsafe {
+            SetFocus(ctrl);
+        }
+    }
+}
+
+fn handle_save(hwnd: HWND, ctx: SaveContext) {
+    let strings = Strings::for_lang(ctx.lang);
 
     let sens_raw = get_control_text(hwnd, IDC_SENSITIVITY).replace(',', ".");
     let smooth_raw = get_control_text(hwnd, IDC_SMOOTHING);
@@ -665,30 +748,54 @@ fn handle_save(hwnd: HWND, state: &SettingsWndState) {
             strings.settings_validation_title,
             strings.settings_invalid_number,
         );
+        focus_control(hwnd, IDC_SENSITIVITY);
         return;
     };
+    if !sens.is_finite() || !(0.1..=5.0).contains(&sens) {
+        show_warning(
+            hwnd,
+            strings.settings_validation_title,
+            strings.settings_range_sensitivity,
+        );
+        focus_control(hwnd, IDC_SENSITIVITY);
+        return;
+    }
+
     let Ok(smoothing_ms) = smooth_raw.trim().parse::<u32>() else {
         show_warning(
             hwnd,
             strings.settings_validation_title,
             strings.settings_invalid_number,
         );
+        focus_control(hwnd, IDC_SMOOTHING);
         return;
     };
+    if smoothing_ms > 500 {
+        show_warning(
+            hwnd,
+            strings.settings_validation_title,
+            strings.settings_range_smoothing,
+        );
+        focus_control(hwnd, IDC_SMOOTHING);
+        return;
+    }
+
     let Ok(timeout_ms) = timeout_raw.trim().parse::<u64>() else {
         show_warning(
             hwnd,
             strings.settings_validation_title,
             strings.settings_invalid_number,
         );
+        focus_control(hwnd, IDC_TIMEOUT);
         return;
     };
-    if !sens.is_finite() {
+    if !(50..=2000).contains(&timeout_ms) {
         show_warning(
             hwnd,
             strings.settings_validation_title,
-            strings.settings_invalid_number,
+            strings.settings_range_timeout,
         );
+        focus_control(hwnd, IDC_TIMEOUT);
         return;
     }
 
@@ -699,6 +806,7 @@ fn handle_save(hwnd: HWND, state: &SettingsWndState) {
             strings.settings_validation_title,
             strings.settings_invalid_hotkey,
         );
+        focus_control(hwnd, IDC_PAUSE_HOTKEY);
         return;
     }
 
@@ -732,41 +840,46 @@ fn handle_save(hwnd: HWND, state: &SettingsWndState) {
         pause_hotkey,
         trigger,
         backend,
-        sensitivity: sens.clamp(0.1, 5.0),
-        smoothing_ms: smoothing_ms.min(500),
-        gesture_timeout_ms: timeout_ms.clamp(50, 2000),
+        sensitivity: sens,
+        smoothing_ms,
+        gesture_timeout_ms: timeout_ms,
         invert_zoom,
         excluded_apps: AppFilter::from_list_str(&excluded_raw),
-        fallback_apps: state.base_config.fallback_apps.clone(),
-        check_updates: state.base_config.check_updates,
+        fallback_apps: ctx.fallback_apps,
+        check_updates: ctx.check_updates,
     };
 
-    if let Err(err) = paths::save_config(&updated) {
-        show_warning(hwnd, strings.settings_validation_title, &err);
+    if let Err(_err) = paths::save_config(&updated) {
+        show_warning(
+            hwnd,
+            strings.settings_validation_title,
+            strings.settings_save_error,
+        );
         return;
     }
 
-    let _ = autostart::set_enabled(autostart_enabled);
-
     let mut hotkey_conflict = false;
-    if !state.owner_hwnd.is_null() {
+    if !ctx.owner_hwnd.is_null() {
         // SAFETY: `TrayHost` vive en el mismo hilo UI; `SendMessageW` aplica recarga síncrona
-        // y devuelve `1` si `RegisterHotKey` falló por conflicto con otra aplicación.
-        hotkey_conflict =
-            unsafe { SendMessageW(state.owner_hwnd, WM_APP_SETTINGS_SAVED, 0, 0) } != 0;
+        // (incluyendo Registro de autoinicio) y devuelve `1` si `RegisterHotKey` tuvo conflicto.
+        hotkey_conflict = unsafe { SendMessageW(ctx.owner_hwnd, WM_APP_SETTINGS_SAVED, 0, 0) } != 0;
     }
 
     if hotkey_conflict {
+        let effective_lang = Lang::resolve(updated.language, locale::detect_system_lang());
+        let conflict_strings = Strings::for_lang(effective_lang);
         show_warning(
             hwnd,
-            strings.settings_hotkey_conflict_title,
-            strings.settings_hotkey_conflict_msg,
+            conflict_strings.settings_hotkey_conflict_title,
+            conflict_strings.settings_hotkey_conflict_msg,
         );
     }
 
-    // SAFETY: Cierra limpiamente la ventana tras guardar.
+    // SAFETY: No existe ningún préstamo activo sobre `SettingsWndState` al destruir la ventana.
     unsafe {
-        DestroyWindow(hwnd);
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
     }
 }
 
@@ -819,6 +932,40 @@ fn create_label(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn create_label_wrapped(
+    parent: HWND,
+    hinstance: *mut c_void,
+    hfont: HFONT,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> HWND {
+    let cls = to_wide_nul("STATIC");
+    let txt = to_wide_nul(text);
+    // SAFETY: Crea control hijo estándar `STATIC` sin `SS_CENTERIMAGE` para permitir ajuste.
+    let ctrl = unsafe {
+        CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            txt.as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            x,
+            y,
+            w,
+            h,
+            parent,
+            ptr::null_mut(),
+            hinstance,
+            ptr::null(),
+        )
+    };
+    apply_font(ctrl, hfont);
+    ctrl
+}
+
+#[allow(clippy::too_many_arguments)]
 fn create_edit(
     parent: HWND,
     hinstance: *mut c_void,
@@ -838,6 +985,49 @@ fn create_edit(
             cls.as_ptr(),
             empty.as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (ES_AUTOHSCROLL as u32),
+            x,
+            y,
+            w,
+            h,
+            parent,
+            id as usize as HMENU,
+            hinstance,
+            ptr::null(),
+        )
+    };
+    apply_font(ctrl, hfont);
+    ctrl
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_multiline_edit(
+    parent: HWND,
+    hinstance: *mut c_void,
+    hfont: HFONT,
+    id: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> HWND {
+    let cls = to_wide_nul("EDIT");
+    let empty = [0u16];
+    // Omitir `ES_AUTOHSCROLL` y `WS_HSCROLL` es indispensable en Win32 para activar word wrap.
+    // Omitir `ES_WANTRETURN` mantiene `Enter` como acción Guardar (`IDOK`).
+    let style = WS_CHILD
+        | WS_VISIBLE
+        | WS_TABSTOP
+        | WS_VSCROLL
+        | (ES_MULTILINE as u32)
+        | (ES_AUTOVSCROLL as u32)
+        | (ES_LEFT as u32);
+    // SAFETY: Crea control hijo estándar `EDIT` multilínea con borde cliente y ajuste de línea.
+    let ctrl = unsafe {
+        CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            cls.as_ptr(),
+            empty.as_ptr(),
+            style,
             x,
             y,
             w,
@@ -1058,14 +1248,31 @@ unsafe extern "system" fn settings_wnd_proc(
     match msg {
         WM_COMMAND => {
             let cmd_id = (w_param & 0xFFFF) as i32;
+            let notify_code = w_param >> 16;
+            if notify_code != BN_CLICKED {
+                return 0;
+            }
             match cmd_id {
                 IDOK => {
-                    let ptr =
-                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsWndState;
-                    if !ptr.is_null() {
-                        // SAFETY: `ptr` es válido mientras no haya llegado `WM_NCDESTROY`.
-                        let state = unsafe { &*ptr };
-                        handle_save(hwnd, state);
+                    let ctx = {
+                        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+                            as *mut SettingsWndState;
+                        if ptr.is_null() {
+                            None
+                        } else {
+                            // SAFETY: El préstamo de `state` termina en este bloque antes de
+                            // llamar a `handle_save` (que puede invocar `DestroyWindow`).
+                            let state = unsafe { &*ptr };
+                            Some(SaveContext {
+                                owner_hwnd: state.owner_hwnd,
+                                lang: state.lang,
+                                fallback_apps: state.base_config.fallback_apps.clone(),
+                                check_updates: state.base_config.check_updates,
+                            })
+                        }
+                    };
+                    if let Some(save_ctx) = ctx {
+                        handle_save(hwnd, save_ctx);
                     }
                     return 0;
                 }
@@ -1077,7 +1284,15 @@ unsafe extern "system" fn settings_wnd_proc(
                     return 0;
                 }
                 IDC_BTN_RESET => {
-                    populate_controls(hwnd, &Config::default());
+                    let defaults = Config::default();
+                    let ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsWndState;
+                    if !ptr.is_null() {
+                        // SAFETY: `ptr` es válido mientras no haya llegado `WM_NCDESTROY`.
+                        let state = unsafe { &mut *ptr };
+                        state.base_config = defaults.clone();
+                    }
+                    populate_controls(hwnd, &defaults);
                     return 0;
                 }
                 _ => {}
@@ -1086,8 +1301,8 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_DPICHANGED => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsWndState;
             if !ptr.is_null() && l_param != 0 {
-                // SAFETY: `ptr` es válido antes de `WM_NCDESTROY` y `l_param` apunta a `RECT`.
-                let state = unsafe { &mut *ptr };
+                // SAFETY: `l_param` apunta a `RECT` y los handles GDI previos se mantienen vivos
+                // hasta después de reasignar `WM_SETFONT`/`WM_SETICON`.
                 let new_dpi = ((w_param & 0xFFFF) as u32).clamp(72, 384);
                 let scale = new_dpi as f32 / 96.0;
                 let s = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
@@ -1112,24 +1327,34 @@ unsafe extern "system" fn settings_wnd_proc(
                     );
                 }
 
-                state._font = create_ui_font(new_dpi);
-                state._icon_small = OwnedIcon::from_ico_bytes(ICO_APP, s(16).clamp(16, 48));
-                state._icon_big = OwnedIcon::from_ico_bytes(ICO_APP, s(32).clamp(24, 64));
-                if let Some(ref ic) = state._icon_small {
-                    unsafe {
-                        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, ic.raw() as LPARAM);
-                    }
-                }
-                if let Some(ref ic) = state._icon_big {
-                    unsafe {
-                        SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, ic.raw() as LPARAM);
-                    }
-                }
+                let new_font = create_ui_font(new_dpi);
+                let new_small = OwnedIcon::from_ico_bytes(ICO_APP, s(16).clamp(16, 48));
+                let new_big = OwnedIcon::from_ico_bytes(ICO_APP, s(32).clamp(24, 64));
 
-                let hfont = state._font.0;
-                for &(ctrl, rect) in &state.controls {
+                let (_old_font, _old_small, _old_big, controls_snapshot, new_hfont) = {
+                    let state = unsafe { &mut *ptr };
+                    let hfont = new_font.0;
+                    let old_font = std::mem::replace(&mut state._font, new_font);
+                    let old_small = std::mem::replace(&mut state._icon_small, new_small);
+                    let old_big = std::mem::replace(&mut state._icon_big, new_big);
+                    let icon_small_raw = state._icon_small.as_ref().map(OwnedIcon::raw);
+                    let icon_big_raw = state._icon_big.as_ref().map(OwnedIcon::raw);
+                    if let Some(ic) = icon_small_raw {
+                        unsafe {
+                            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, ic as LPARAM);
+                        }
+                    }
+                    if let Some(ic) = icon_big_raw {
+                        unsafe {
+                            SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, ic as LPARAM);
+                        }
+                    }
+                    (old_font, old_small, old_big, state.controls.clone(), hfont)
+                };
+
+                for &(ctrl, rect) in &controls_snapshot {
                     unsafe {
-                        SendMessageW(ctrl, WM_SETFONT, hfont as WPARAM, 0);
+                        SendMessageW(ctrl, WM_SETFONT, new_hfont as WPARAM, 1);
                         MoveWindow(
                             ctrl,
                             s(rect.left),
@@ -1140,9 +1365,18 @@ unsafe extern "system" fn settings_wnd_proc(
                         );
                     }
                 }
+                let excluded_ctrl = unsafe { GetDlgItem(hwnd, IDC_EXCLUDED_APPS) };
+                if !excluded_ctrl.is_null() {
+                    // Fuerza el recálculo del word wrap tras cambiar fuente y tamaño.
+                    unsafe {
+                        SendMessageW(excluded_ctrl, EM_SETRECT, 0, 0);
+                        InvalidateRect(excluded_ctrl, ptr::null(), 1);
+                    }
+                }
                 unsafe {
                     InvalidateRect(hwnd, ptr::null(), 1);
                 }
+                // `_old_font`, `_old_small` y `_old_big` se liberan aquí de forma segura.
             }
             return 0;
         }

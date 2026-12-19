@@ -97,11 +97,15 @@ pub enum LanguageSetting {
 
 impl LanguageSetting {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "es" | "es-es" | "es-ec" | "es-419" => Some(Self::Es),
-            "en" | "en-us" | "en-gb" => Some(Self::En),
-            _ => None,
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm == "auto" {
+            Some(Self::Auto)
+        } else if norm == "es" || norm.starts_with("es-") {
+            Some(Self::Es)
+        } else if norm == "en" || norm.starts_with("en-") {
+            Some(Self::En)
+        } else {
+            None
         }
     }
 
@@ -148,7 +152,7 @@ impl ParsedHotkey {
         for part in trimmed.split('+') {
             let tok = part.trim().to_ascii_lowercase();
             if tok.is_empty() {
-                return Err(format!("token vacío en pause_hotkey='{trimmed}'"));
+                return Err(format!("empty token in pause_hotkey='{trimmed}'"));
             }
             match tok.as_str() {
                 "ctrl" | "control" => ctrl = true,
@@ -158,27 +162,25 @@ impl ParsedHotkey {
                 key => {
                     if vk_code.is_some() {
                         return Err(format!(
-                            "más de una tecla principal en pause_hotkey='{trimmed}'"
+                            "more than one main key in pause_hotkey='{trimmed}'"
                         ));
                     }
                     vk_code = Some(parse_vk_token(key).ok_or_else(|| {
-                        format!("tecla no soportada '{key}' en pause_hotkey='{trimmed}'")
+                        format!("unsupported key '{key}' in pause_hotkey='{trimmed}'")
                     })?);
                 }
             }
         }
 
         let Some(vk) = vk_code else {
-            return Err(format!(
-                "falta la tecla principal en pause_hotkey='{trimmed}'"
-            ));
+            return Err(format!("missing main key in pause_hotkey='{trimmed}'"));
         };
 
-        // Exigir al menos un modificador salvo teclas de función dedicadas (F1-F24, Pause, ScrollLock).
+        // Require at least one modifier except for dedicated function keys (F1-F24, Pause, ScrollLock).
         let is_standalone_ok = (0x70..=0x87).contains(&vk) || vk == 0x13 || vk == 0x91;
         if !(ctrl || alt || shift || win || is_standalone_ok) {
             return Err(format!(
-                "pause_hotkey='{trimmed}' requiere al menos un modificador (Ctrl/Alt/Shift/Win)"
+                "pause_hotkey='{trimmed}' requires at least one modifier (Ctrl/Alt/Shift/Win)"
             ));
         }
 
@@ -235,7 +237,7 @@ pub struct ConfigWarning {
 
 impl fmt::Display for ConfigWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "línea {}: {}", self.line, self.message)
+        write!(f, "line {}: {}", self.line, self.message)
     }
 }
 
@@ -307,7 +309,7 @@ impl Config {
                 } else {
                     warnings.push(ConfigWarning {
                         line: line_no,
-                        message: "encabezado de sección sin cierre ']'".to_string(),
+                        message: "section header missing closing ']'".to_string(),
                     });
                 }
                 continue;
@@ -316,7 +318,7 @@ impl Config {
             let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
                 warnings.push(ConfigWarning {
                     line: line_no,
-                    message: "línea sin formato clave = valor (ignorada)".to_string(),
+                    message: "line is not in key = value format (ignored)".to_string(),
                 });
                 continue;
             };
@@ -329,14 +331,14 @@ impl Config {
                     Some(v) => cfg.language = v,
                     None => warnings.push(ConfigWarning {
                         line: line_no,
-                        message: format!("valor inválido para language='{val}' (usando auto)"),
+                        message: format!("invalid value for language='{val}' (using auto)"),
                     }),
                 },
                 ("general" | "", "autostart") => match parse_bool(val) {
                     Some(v) => cfg.autostart = v,
                     None => warnings.push(ConfigWarning {
                         line: line_no,
-                        message: format!("valor inválido para autostart='{val}'"),
+                        message: format!("invalid value for autostart='{val}'"),
                     }),
                 },
                 ("general" | "hotkeys" | "", "pause_hotkey") => {
@@ -346,14 +348,14 @@ impl Config {
                     Some(v) => cfg.trigger = v,
                     None => warnings.push(ConfigWarning {
                         line: line_no,
-                        message: format!("valor inválido para trigger='{val}' (usando alt)"),
+                        message: format!("invalid value for trigger='{val}' (using alt)"),
                     }),
                 },
                 ("zoom" | "", "backend") => match BackendSetting::parse(val) {
                     Some(v) => cfg.backend = v,
                     None => warnings.push(ConfigWarning {
                         line: line_no,
-                        message: format!("valor inválido para backend='{val}' (usando auto)"),
+                        message: format!("invalid value for backend='{val}' (using auto)"),
                     }),
                 },
                 ("zoom" | "", "sensitivity") => match val.parse::<f32>() {
@@ -363,7 +365,7 @@ impl Config {
                             warnings.push(ConfigWarning {
                                 line: line_no,
                                 message: format!(
-                                    "sensitivity={v} fuera de rango (0.1..5.0), ajustado a {clamped}"
+                                    "sensitivity={v} out of range (0.1..5.0), clamped to {clamped}"
                                 ),
                             });
                         }
@@ -371,7 +373,7 @@ impl Config {
                     }
                     _ => warnings.push(ConfigWarning {
                         line: line_no,
-                        message: format!("valor inválido para sensitivity='{val}'"),
+                        message: format!("invalid value for sensitivity='{val}'"),
                     }),
                 },
                 ("zoom" | "", "smoothing_ms") => match val.parse::<u32>() {
@@ -381,7 +383,7 @@ impl Config {
                             warnings.push(ConfigWarning {
                                 line: line_no,
                                 message: format!(
-                                    "smoothing_ms={v} fuera de rango (0..500), ajustado a {clamped}"
+                                    "smoothing_ms={v} out of range (0..500), clamped to {clamped}"
                                 ),
                             });
                         }
@@ -389,7 +391,7 @@ impl Config {
                     }
                     Err(_) => warnings.push(ConfigWarning {
                         line: line_no,
-                        message: format!("valor inválido para smoothing_ms='{val}'"),
+                        message: format!("invalid value for smoothing_ms='{val}'"),
                     }),
                 },
                 ("zoom" | "", "gesture_timeout_ms") => match val.parse::<u64>() {
@@ -399,7 +401,7 @@ impl Config {
                             warnings.push(ConfigWarning {
                                 line: line_no,
                                 message: format!(
-                                    "gesture_timeout_ms={v} fuera de rango (50..2000), ajustado a {clamped}"
+                                    "gesture_timeout_ms={v} out of range (50..2000), clamped to {clamped}"
                                 ),
                             });
                         }
@@ -407,14 +409,14 @@ impl Config {
                     }
                     Err(_) => warnings.push(ConfigWarning {
                         line: line_no,
-                        message: format!("valor inválido para gesture_timeout_ms='{val}'"),
+                        message: format!("invalid value for gesture_timeout_ms='{val}'"),
                     }),
                 },
                 ("zoom" | "", "invert_zoom") => match parse_bool(val) {
                     Some(v) => cfg.invert_zoom = v,
                     None => warnings.push(ConfigWarning {
                         line: line_no,
-                        message: format!("valor inválido para invert_zoom='{val}'"),
+                        message: format!("invalid value for invert_zoom='{val}'"),
                     }),
                 },
                 ("apps" | "", "excluded_apps") => {
@@ -427,14 +429,14 @@ impl Config {
                     Some(v) => cfg.check_updates = v,
                     None => warnings.push(ConfigWarning {
                         line: line_no,
-                        message: format!("valor inválido para check_updates='{val}'"),
+                        message: format!("invalid value for check_updates='{val}'"),
                     }),
                 },
                 _ => {
                     // Claves desconocidas o futuras se ignoran sin bloquear el arranque.
                     warnings.push(ConfigWarning {
                         line: line_no,
-                        message: format!("clave desconocida '[{section}] {key}' (ignorada)"),
+                        message: format!("unknown key '[{section}] {key}' (ignored)"),
                     });
                 }
             }
@@ -626,6 +628,19 @@ mod tests {
         assert!(cfg.excluded_apps.matches_str("blender.exe"));
         assert!(cfg.fallback_apps.matches_str("sumatrapdf.exe"));
         assert_eq!(warnings.len(), 5);
+        assert!(warnings[0].to_string().starts_with("line "));
+        assert!(warnings.iter().all(|w| w.message.contains("out of range")
+            || w.message.contains("unknown key")
+            || w.message.contains("not in key = value")));
+    }
+
+    #[test]
+    fn parses_regional_language_prefixes() {
+        assert_eq!(LanguageSetting::parse("es-mx"), Some(LanguageSetting::Es));
+        assert_eq!(LanguageSetting::parse("ES-AR"), Some(LanguageSetting::Es));
+        assert_eq!(LanguageSetting::parse("en-ca"), Some(LanguageSetting::En));
+        assert_eq!(LanguageSetting::parse("en-AU"), Some(LanguageSetting::En));
+        assert_eq!(LanguageSetting::parse("fr-FR"), None);
     }
 
     #[test]
@@ -661,5 +676,7 @@ mod tests {
         // Tecla sola sin modificador no debe permitirse para evitar secuestrar escritura normal.
         assert!(ParsedHotkey::parse("Z").is_err());
         assert!(ParsedHotkey::parse("Ctrl+Alt").is_err());
+        let err = ParsedHotkey::parse("Z").unwrap_err();
+        assert!(err.contains("requires at least one modifier"));
     }
 }

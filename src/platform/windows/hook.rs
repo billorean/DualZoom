@@ -2,10 +2,11 @@ use std::cell::{RefCell, UnsafeCell};
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{HANDLE, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Threading::SetEvent;
+use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LMENU, VK_LWIN, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
@@ -32,7 +33,6 @@ const QUEUE_MASK: usize = QUEUE_CAPACITY - 1;
 pub enum HookEvent {
     Wheel(WheelSample),
     TriggerReleased,
-    Cancel,
     ReinjectDown(MouseButton),
     ReinjectClick(MouseButton),
 }
@@ -78,6 +78,24 @@ impl SpscQueue {
         true
     }
 
+    /// Inserta un evento de rueda reservando 4 ranuras libres para eventos críticos de control
+    /// (`ReinjectClick`, `ReinjectDown`, `TriggerReleased`).
+    pub fn push_wheel(&self, event: HookEvent) -> bool {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) + 4 >= QUEUE_CAPACITY {
+            return false;
+        }
+
+        let idx = tail & QUEUE_MASK;
+        // SAFETY: Idéntica invariante de propiedad exclusiva de `slots[idx]` que `push`.
+        unsafe {
+            (*self.slots[idx].get()).write(event);
+        }
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        true
+    }
+
     /// Extrae el siguiente evento en orden FIFO. Devuelve `None` si el buffer está vacío.
     pub fn pop(&self) -> Option<HookEvent> {
         let head = self.head.load(Ordering::Relaxed);
@@ -108,6 +126,31 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_TRIGGER_CODE: AtomicU8 = AtomicU8::new(0);
 static BUTTON_TRIGGER_HELD: AtomicBool = AtomicBool::new(false);
 static BUTTON_RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
+static CANCEL_PENDING: AtomicBool = AtomicBool::new(false);
+static DRAG_THRESHOLD_PX: AtomicI32 = AtomicI32::new(4);
+
+#[cfg(test)]
+pub(crate) fn test_hook_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Actualiza el umbral de arrastre de `RMB` según el DPI real del monitor activo.
+pub fn refresh_drag_threshold_for_dpi(dpi: u32) {
+    let clamped_dpi = dpi.clamp(72, 384);
+    // SAFETY: `GetSystemMetricsForDpi` no tiene precondiciones de memoria.
+    let drag_px = unsafe { GetSystemMetricsForDpi(SM_CXDRAG, clamped_dpi) }.max(4);
+    let prev = DRAG_THRESHOLD_PX.swap(drag_px, Ordering::AcqRel);
+    if prev != drag_px {
+        BUTTON_RESET_REQUESTED.store(true, Ordering::Release);
+    }
+}
+
+/// Consume la bandera atómica de cancelación pendiente (no se pierde aunque la cola se llene).
+#[inline]
+pub fn take_cancel_pending() -> bool {
+    CANCEL_PENDING.swap(false, Ordering::AcqRel)
+}
 
 thread_local! {
     /// Estado del disparador de botón en el hilo dueño de `WH_MOUSE_LL` (cero `unsafe`).
@@ -151,8 +194,8 @@ pub fn toggle_paused() -> bool {
 pub fn force_cancel_and_reset() {
     BUTTON_RESET_REQUESTED.store(true, Ordering::Release);
     BUTTON_TRIGGER_HELD.store(false, Ordering::Release);
+    CANCEL_PENDING.store(true, Ordering::Release);
     if GESTURE_ACTIVE_HINT.load(Ordering::Acquire) {
-        let _ = EVENT_QUEUE.push(HookEvent::Cancel);
         signal_worker();
     }
 }
@@ -184,8 +227,8 @@ pub fn is_trigger_held(trigger: TriggerKind) -> bool {
         return false;
     }
     match trigger {
-        TriggerKind::Alt => is_vk_down(VK_LMENU),
-        TriggerKind::CtrlShift => is_vk_down(VK_CONTROL) && is_vk_down(VK_SHIFT),
+        TriggerKind::Alt => read_modifier_state().is_left_alt_only(),
+        TriggerKind::CtrlShift => read_modifier_state().is_ctrl_shift_only(),
         TriggerKind::XButton1 | TriggerKind::XButton2 | TriggerKind::Rmb => {
             BUTTON_TRIGGER_HELD.load(Ordering::Acquire)
         }
@@ -254,6 +297,7 @@ impl MouseHook {
 
         // SAFETY: `GetSystemMetrics(SM_CXDRAG)` no tiene precondiciones de memoria.
         let drag_px = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
+        DRAG_THRESHOLD_PX.store(drag_px, Ordering::Release);
         BUTTON_MACHINE.with(|cell| {
             *cell.borrow_mut() = ButtonTriggerMachine::new(drag_px);
         });
@@ -261,6 +305,7 @@ impl MouseHook {
         PAUSED.store(false, Ordering::Release);
         BUTTON_TRIGGER_HELD.store(false, Ordering::Release);
         BUTTON_RESET_REQUESTED.store(false, Ordering::Release);
+        CANCEL_PENDING.store(false, Ordering::Release);
         ACTIVE_TRIGGER_CODE.store(encode_trigger(trigger), Ordering::Release);
         WAKE_EVENT_HANDLE.store(wake_event, Ordering::Release);
 
@@ -310,7 +355,12 @@ unsafe extern "system" fn low_level_mouse_proc(
 
         if info.dwExtraInfo != DUALZOOM_EXTRA_INFO {
             if BUTTON_RESET_REQUESTED.swap(false, Ordering::AcqRel) {
-                BUTTON_MACHINE.with(|cell| cell.borrow_mut().reset());
+                let drag_px = DRAG_THRESHOLD_PX.load(Ordering::Acquire).max(4);
+                BUTTON_MACHINE.with(|cell| {
+                    let mut bm = cell.borrow_mut();
+                    bm.cancel_hold();
+                    bm.set_drag_threshold_px(drag_px);
+                });
                 BUTTON_TRIGGER_HELD.store(false, Ordering::Release);
             }
 
@@ -346,7 +396,7 @@ fn handle_modifier_trigger(msg: u32, info: &MSLLHOOKSTRUCT, trigger: TriggerKind
                     x: info.pt.x,
                     y: info.pt.y,
                 };
-                let _ = EVENT_QUEUE.push(HookEvent::Wheel(sample));
+                let _ = EVENT_QUEUE.push_wheel(HookEvent::Wheel(sample));
                 signal_worker();
             }
             return true;
@@ -354,7 +404,7 @@ fn handle_modifier_trigger(msg: u32, info: &MSLLHOOKSTRUCT, trigger: TriggerKind
     } else if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN)
         && GESTURE_ACTIVE_HINT.load(Ordering::Relaxed)
     {
-        let _ = EVENT_QUEUE.push(HookEvent::Cancel);
+        CANCEL_PENDING.store(true, Ordering::Release);
         signal_worker();
     }
     false
@@ -412,10 +462,14 @@ fn handle_button_trigger(msg: u32, info: &MSLLHOOKSTRUCT, btn: MouseButton) -> b
                 signal_worker();
                 return true;
             }
+            ButtonUpAction::SuppressOnly => return true,
         }
     }
 
     if msg == WM_MOUSEWHEEL && BUTTON_TRIGGER_HELD.load(Ordering::Relaxed) {
+        if window_watch::is_point_bypassed(info.pt.x, info.pt.y) {
+            return false;
+        }
         let consumed = BUTTON_MACHINE.with(|cell| cell.borrow_mut().on_wheel());
         if consumed {
             let delta = (info.mouseData >> 16) as i16;
@@ -425,7 +479,7 @@ fn handle_button_trigger(msg: u32, info: &MSLLHOOKSTRUCT, btn: MouseButton) -> b
                     x: info.pt.x,
                     y: info.pt.y,
                 };
-                let _ = EVENT_QUEUE.push(HookEvent::Wheel(sample));
+                let _ = EVENT_QUEUE.push_wheel(HookEvent::Wheel(sample));
                 signal_worker();
             }
             return true;
@@ -437,7 +491,7 @@ fn handle_button_trigger(msg: u32, info: &MSLLHOOKSTRUCT, btn: MouseButton) -> b
         && !is_matching_button_down(msg, info.mouseData, btn)
         && GESTURE_ACTIVE_HINT.load(Ordering::Relaxed)
     {
-        let _ = EVENT_QUEUE.push(HookEvent::Cancel);
+        CANCEL_PENDING.store(true, Ordering::Release);
         signal_worker();
     }
 
@@ -492,7 +546,7 @@ mod tests {
                 });
                 assert!(q.push(ev));
             }
-            assert!(!q.push(HookEvent::Cancel));
+            assert!(!q.push(HookEvent::TriggerReleased));
 
             for i in 0..QUEUE_CAPACITY {
                 let expected = HookEvent::Wheel(WheelSample {

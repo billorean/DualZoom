@@ -417,7 +417,12 @@ impl PinchPhysics {
                 return PhysicsAction::RepinchEnd(edge_pair.0, edge_pair.1);
             }
 
-            self.target_log = edge_log;
+            // Durante un gesto activo (`allow_repinch == true`), preservamos `self.target_log`
+            // para que muescas sucesivas con baja sensibilidad o micro-deltas acumulen excedente
+            // hasta superar `min_repinch_remaining_log` en lugar de quedar bloqueadas en el borde.
+            if !allow_repinch {
+                self.target_log = edge_log;
+            }
             if edge_span == self.last_sent_span {
                 return PhysicsAction::NoChange;
             }
@@ -789,5 +794,42 @@ mod tests {
         }
         assert!(!phys.is_waiting_repinch_begin());
         assert!(!phys.has_pending_motion());
+    }
+
+    #[test]
+    fn micro_deltas_at_low_sensitivity_accumulate_and_trigger_repinch() {
+        let geom = default_touch_geometry();
+        let mut phys = PinchPhysics::new(
+            geom,
+            PhysicsParams {
+                sensitivity: 0.1,
+                smoothing_ms: 0,
+                invert_zoom: false,
+            },
+        );
+
+        // Posicionamos justo antes del borde superior y enviamos micro-deltas (< min_repinch_remaining_log).
+        phys.current_log = phys.max_segment_log - 0.005;
+        phys.target_log = phys.current_log;
+
+        let mut saw_repinch_end = false;
+        let mut saw_repinch_begin = false;
+        for _ in 0..80 {
+            phys.apply_wheel_delta(20);
+            match phys.step(8.0) {
+                PhysicsAction::RepinchEnd(_, _) => {
+                    saw_repinch_end = true;
+                }
+                PhysicsAction::RepinchBegin(_, _) => {
+                    saw_repinch_begin = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_repinch_end && saw_repinch_begin,
+            "los micro-deltas con sensitivity=0.1 deben acumularse y disparar re-pinch"
+        );
     }
 }

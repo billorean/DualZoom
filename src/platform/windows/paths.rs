@@ -1,7 +1,7 @@
 use std::ffi::{OsString, c_void};
 use std::fs;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 
@@ -91,32 +91,38 @@ pub fn local_install_dir() -> Result<PathBuf, WinError> {
     )
 }
 
+fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create configuration directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let tmp_path = path.with_extension("ini.tmp");
+    fs::write(&tmp_path, content)
+        .map_err(|e| format!("Failed to write temporary '{}': {e}", tmp_path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to save '{}': {err}", path.display()));
+    }
+    Ok(())
+}
+
 /// Carga `%APPDATA%\DualZoom\config.ini`. Si no existe, crea el directorio y escribe el archivo
 /// comentado con los valores por defecto (sincronizando `autostart` con el estado real del Registro).
 pub fn load_or_create_config() -> Result<LoadedConfig, String> {
     let path = config_file_path().map_err(|e| format!("Failed to resolve %APPDATA%: {e}"))?;
 
     if !path.exists() {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "Failed to create configuration directory '{}': {e}",
-                    parent.display()
-                )
-            })?;
-        }
         let default_cfg = Config {
             autostart: autostart::is_enabled(),
             ..Config::default()
         };
         let lang = Lang::resolve(default_cfg.language, locale::detect_system_lang());
         let ini_text = default_cfg.to_ini_string_for_lang(lang);
-        fs::write(&path, ini_text).map_err(|e| {
-            format!(
-                "Failed to write initial configuration to '{}': {e}",
-                path.display()
-            )
-        })?;
+        write_file_atomic(&path, &ini_text)?;
         return Ok(LoadedConfig {
             path,
             config: default_cfg,
@@ -140,13 +146,8 @@ pub fn load_or_create_config() -> Result<LoadedConfig, String> {
 /// Guarda `config` en `%APPDATA%\DualZoom\config.ini`, creando el directorio si no existe.
 pub fn save_config(config: &Config) -> Result<(), String> {
     let path = config_file_path().map_err(|e| format!("Failed to resolve %APPDATA%: {e}"))?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create directory '{}': {e}", parent.display()))?;
-    }
     let lang = Lang::resolve(config.language, locale::detect_system_lang());
-    fs::write(&path, config.to_ini_string_for_lang(lang))
-        .map_err(|e| format!("Failed to save '{}': {e}", path.display()))
+    write_file_atomic(&path, &config.to_ini_string_for_lang(lang))
 }
 
 /// Actualiza la línea `autostart = true|false` en `config.ini` preservando comentarios y formato.
@@ -161,33 +162,57 @@ pub fn update_autostart_setting(enabled: bool) -> Result<(), String> {
         }
     };
 
+    let out = patch_autostart_in_ini(&content, enabled);
+    write_file_atomic(&path, &out)
+}
+
+fn patch_autostart_in_ini(content: &str, enabled: bool) -> String {
     let target_line = format!("autostart = {enabled}");
+    let mut section = String::new();
     let mut replaced = false;
-    let mut out = String::with_capacity(content.len() + 32);
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut general_header_idx: Option<usize> = None;
 
     for line in content.lines() {
         let trimmed = line.trim();
-        let is_autostart = !trimmed.starts_with('#')
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                section = rest[..end].trim().to_ascii_lowercase();
+                if section == "general" && general_header_idx.is_none() {
+                    general_header_idx = Some(lines_out.len());
+                }
+            }
+            lines_out.push(line.to_string());
+            continue;
+        }
+
+        let in_general = section.is_empty() || section == "general";
+        let is_autostart = in_general
+            && !trimmed.starts_with('#')
             && !trimmed.starts_with(';')
             && trimmed
                 .split_once('=')
                 .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("autostart"));
         if is_autostart && !replaced {
-            out.push_str(&target_line);
-            out.push('\n');
+            lines_out.push(target_line.clone());
             replaced = true;
         } else {
-            out.push_str(line);
-            out.push('\n');
+            lines_out.push(line.to_string());
         }
     }
 
     if !replaced {
-        out.push_str(&target_line);
-        out.push('\n');
+        if let Some(idx) = general_header_idx {
+            lines_out.insert(idx + 1, target_line);
+        } else {
+            lines_out.insert(0, "[general]".to_string());
+            lines_out.insert(1, target_line);
+        }
     }
 
-    fs::write(&path, out).map_err(|e| format!("Failed to save '{}': {e}", path.display()))
+    let mut out = lines_out.join("\n");
+    out.push('\n');
+    out
 }
 
 #[cfg(test)]
@@ -202,5 +227,30 @@ mod tests {
         let install =
             local_install_dir().expect("debe resolver %LocalAppData%\\Programs\\DualZoom");
         assert!(install.ends_with(PathBuf::from("Programs").join("DualZoom")));
+    }
+
+    #[test]
+    fn patch_autostart_updates_or_inserts_in_general_section() {
+        // 1. Clave existente en [general]
+        let existing =
+            "[general]\nlanguage = es\nautostart = false\n[updates]\ncheck_updates = false\n";
+        let updated = patch_autostart_in_ini(existing, true);
+        let (cfg, warnings) = Config::parse_ini(&updated);
+        assert!(warnings.is_empty());
+        assert!(cfg.autostart);
+
+        // 2. Clave ausente con [general] y [updates]: debe ir bajo [general], no al final
+        let missing = "[general]\nlanguage = en\n\n[updates]\ncheck_updates = false\n";
+        let inserted = patch_autostart_in_ini(missing, true);
+        let (cfg, warnings) = Config::parse_ini(&inserted);
+        assert!(warnings.is_empty(), "warnings inesperados: {warnings:?}");
+        assert!(cfg.autostart);
+
+        // 3. Sin sección [general]: debe anteponer [general]
+        let no_general = "[updates]\ncheck_updates = false\n";
+        let prepended = patch_autostart_in_ini(no_general, true);
+        let (cfg, warnings) = Config::parse_ini(&prepended);
+        assert!(warnings.is_empty(), "warnings inesperados: {warnings:?}");
+        assert!(cfg.autostart);
     }
 }

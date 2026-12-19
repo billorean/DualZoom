@@ -65,9 +65,16 @@ pub enum TextKey {
     SettingsCancel,
     SettingsValidationTitle,
     SettingsInvalidNumber,
+    SettingsRangeSensitivity,
+    SettingsRangeSmoothing,
+    SettingsRangeTimeout,
     SettingsInvalidHotkey,
     SettingsHotkeyConflictTitle,
     SettingsHotkeyConflictMsg,
+    SettingsSaveError,
+    TrayErrorTitle,
+    TrayOpenConfigError,
+    TrayReloadConfigError,
 }
 
 /// Catálogo de cadenas de interfaz (cero asignaciones para idiomas embebidos).
@@ -110,9 +117,16 @@ pub struct Strings {
     pub settings_cancel: &'static str,
     pub settings_validation_title: &'static str,
     pub settings_invalid_number: &'static str,
+    pub settings_range_sensitivity: &'static str,
+    pub settings_range_smoothing: &'static str,
+    pub settings_range_timeout: &'static str,
     pub settings_invalid_hotkey: &'static str,
     pub settings_hotkey_conflict_title: &'static str,
     pub settings_hotkey_conflict_msg: &'static str,
+    pub settings_save_error: &'static str,
+    pub tray_error_title: &'static str,
+    pub tray_open_config_error: &'static str,
+    pub tray_reload_config_error: &'static str,
 }
 
 impl Strings {
@@ -162,9 +176,16 @@ impl Strings {
             TextKey::SettingsCancel => self.settings_cancel,
             TextKey::SettingsValidationTitle => self.settings_validation_title,
             TextKey::SettingsInvalidNumber => self.settings_invalid_number,
+            TextKey::SettingsRangeSensitivity => self.settings_range_sensitivity,
+            TextKey::SettingsRangeSmoothing => self.settings_range_smoothing,
+            TextKey::SettingsRangeTimeout => self.settings_range_timeout,
             TextKey::SettingsInvalidHotkey => self.settings_invalid_hotkey,
             TextKey::SettingsHotkeyConflictTitle => self.settings_hotkey_conflict_title,
             TextKey::SettingsHotkeyConflictMsg => self.settings_hotkey_conflict_msg,
+            TextKey::SettingsSaveError => self.settings_save_error,
+            TextKey::TrayErrorTitle => self.tray_error_title,
+            TextKey::TrayOpenConfigError => self.tray_open_config_error,
+            TextKey::TrayReloadConfigError => self.tray_reload_config_error,
         }
     }
 }
@@ -202,14 +223,21 @@ const ES: Strings = Strings {
     settings_language: "Idioma:",
     settings_language_auto: "Automático (auto)",
     settings_autostart: "Iniciar con Windows",
-    settings_reset: "Restablecer",
-    settings_save: "Guardar",
-    settings_cancel: "Cancelar",
+    settings_reset: "&Restablecer",
+    settings_save: "&Guardar",
+    settings_cancel: "&Cancelar",
     settings_validation_title: "DualZoom — Valor inválido",
     settings_invalid_number: "Revisa los valores numéricos (sensibilidad, suavizado y liberación).",
+    settings_range_sensitivity: "La sensibilidad debe estar entre 0.1 y 5.0.",
+    settings_range_smoothing: "El suavizado debe estar entre 0 y 500 ms.",
+    settings_range_timeout: "El tiempo de liberación debe estar entre 50 y 2000 ms.",
     settings_invalid_hotkey: "El atajo de pausa no es válido (ej. Ctrl+Alt+Z, F12 o vacío).",
     settings_hotkey_conflict_title: "DualZoom — Conflicto de atajo",
     settings_hotkey_conflict_msg: "La configuración se guardó, pero el atajo de pausa ya está en uso por otra aplicación. Elige otra combinación o déjalo vacío.",
+    settings_save_error: "No se pudo guardar config.ini. Verifica los permisos de escritura en %APPDATA%\\DualZoom.",
+    tray_error_title: "DualZoom — Error",
+    tray_open_config_error: "No se pudo abrir config.ini con el editor predeterminado.",
+    tray_reload_config_error: "No se pudo recargar config.ini. Verifica que sea válido y accesible.",
 };
 
 const EN: Strings = Strings {
@@ -245,14 +273,21 @@ const EN: Strings = Strings {
     settings_language: "Language:",
     settings_language_auto: "Automatic (auto)",
     settings_autostart: "Start with Windows",
-    settings_reset: "Reset defaults",
-    settings_save: "Save",
-    settings_cancel: "Cancel",
+    settings_reset: "&Reset defaults",
+    settings_save: "&Save",
+    settings_cancel: "&Cancel",
     settings_validation_title: "DualZoom — Invalid value",
     settings_invalid_number: "Check the numeric fields (sensitivity, smoothing, and timeout).",
+    settings_range_sensitivity: "Sensitivity must be between 0.1 and 5.0.",
+    settings_range_smoothing: "Smoothing must be between 0 and 500 ms.",
+    settings_range_timeout: "Gesture timeout must be between 50 and 2000 ms.",
     settings_invalid_hotkey: "The pause hotkey is invalid (e.g. Ctrl+Alt+Z, F12, or empty).",
     settings_hotkey_conflict_title: "DualZoom — Hotkey conflict",
     settings_hotkey_conflict_msg: "Settings were saved, but the pause hotkey is already in use by another application. Choose a different combination or leave it empty.",
+    settings_save_error: "Could not save config.ini. Check write permissions in %APPDATA%\\DualZoom.",
+    tray_error_title: "DualZoom — Error",
+    tray_open_config_error: "Could not open config.ini with the default editor.",
+    tray_reload_config_error: "Could not reload config.ini. Check that the file is valid and accessible.",
 };
 
 #[cfg(test)]
@@ -306,9 +341,16 @@ mod tests {
             TextKey::SettingsCancel,
             TextKey::SettingsValidationTitle,
             TextKey::SettingsInvalidNumber,
+            TextKey::SettingsRangeSensitivity,
+            TextKey::SettingsRangeSmoothing,
+            TextKey::SettingsRangeTimeout,
             TextKey::SettingsInvalidHotkey,
             TextKey::SettingsHotkeyConflictTitle,
             TextKey::SettingsHotkeyConflictMsg,
+            TextKey::SettingsSaveError,
+            TextKey::TrayErrorTitle,
+            TextKey::TrayOpenConfigError,
+            TextKey::TrayReloadConfigError,
         ];
         for lang in [Lang::Es, Lang::En] {
             let s = Strings::for_lang(lang);

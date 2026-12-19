@@ -5,11 +5,11 @@
 ;   iscc /DMyAppVersion=1.0.0 /DMyArch=arm64 /DMyExePath=..\target\aarch64-pc-windows-msvc\release\dualzoom.exe dualzoom.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 
 #ifndef MyNumericVersion
-  #define MyNumericVersion "1.0.0.0"
+  #define MyNumericVersion "1.0.1.0"
 #endif
 
 #ifndef MyArch
@@ -83,6 +83,7 @@ Name: "autostart"; Description: "{cm:AutostartTask}"; GroupDescription: "{cm:Add
 Source: "{#MyExePath}"; DestDir: "{app}"; DestName: "dualzoom.exe"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.es.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\DualZoom"; Filename: "{app}\dualzoom.exe"; Comment: "Trackpad pinch-to-zoom for your mouse"

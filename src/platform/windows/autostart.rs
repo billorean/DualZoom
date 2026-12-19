@@ -63,14 +63,68 @@ pub fn is_enabled() -> bool {
     status == ERROR_SUCCESS && reg_type == REG_SZ && data_len > 2
 }
 
+/// Comprueba si la entrada de autoinicio apunta exactamente al ejecutable actual (`--minimized`).
+pub fn is_pointing_to_current_exe() -> bool {
+    let Ok(exe_path) = env::current_exe() else {
+        return false;
+    };
+    let expected = format!("\"{}\" --minimized", exe_path.display());
+
+    let Ok(key) = open_run_key(KEY_READ) else {
+        return false;
+    };
+    let name = to_wide_nul(VALUE_NAME);
+    let mut reg_type = 0u32;
+    let mut data_len = 0u32;
+    // SAFETY: Primera consulta solo para conocer la longitud requerida.
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            name.as_ptr(),
+            ptr::null(),
+            &mut reg_type,
+            ptr::null_mut(),
+            &mut data_len,
+        )
+    };
+    if status != ERROR_SUCCESS || reg_type != REG_SZ || data_len < 2 {
+        return false;
+    }
+
+    let u16_len = (data_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; u16_len];
+    let mut actual_len = (buf.len() * size_of::<u16>()) as u32;
+    // SAFETY: `buf` tiene tamaño suficiente y termina en `u16` válido.
+    let q_status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            name.as_ptr(),
+            ptr::null(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut actual_len,
+        )
+    };
+    if q_status != ERROR_SUCCESS || reg_type != REG_SZ {
+        return false;
+    }
+
+    let valid_u16 = (actual_len as usize / 2).min(buf.len());
+    let slice = &buf[..valid_u16];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let value = String::from_utf16_lossy(&slice[..end]);
+    value.trim().eq_ignore_ascii_case(&expected)
+}
+
 /// Crea o elimina la entrada de autoinicio por usuario apuntando al ejecutable actual con `--minimized`.
 pub fn set_enabled(enabled: bool) -> Result<(), WinError> {
     let key = open_run_key(KEY_WRITE)?;
     let name = to_wide_nul(VALUE_NAME);
 
     if enabled {
-        let exe_path =
-            env::current_exe().map_err(|_| WinError::from_code("env::current_exe", 2))?;
+        let exe_path = env::current_exe().map_err(|e| {
+            WinError::from_code("env::current_exe", e.raw_os_error().unwrap_or(2) as u32)
+        })?;
         let command = format!("\"{}\" --minimized", exe_path.display());
         let wide_cmd = to_wide_nul(&command);
         let byte_len = (wide_cmd.len() * size_of::<u16>()) as u32;

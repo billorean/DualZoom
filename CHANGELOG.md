@@ -2,6 +2,24 @@
 
 Todos los cambios relevantes de **DualZoom** se documentan en este archivo.
 
+## [1.0.1] — 2026-12-19
+
+### Corregido
+* **Seguridad de memoria en bandeja y ventana de Configuración:** se encapsuló `AppState` en `RefCell` en `tray_wnd_proc` para eliminar *aliasing* mutable ante mensajes reentrantes de `TrackPopupMenuEx`/`MessageBoxW`/`ShellExecuteW`, y se extraen los datos de `SettingsWndState` antes de llamar a `DestroyWindow` en `handle_save`.
+* **Reasignación segura de handles GDI en `WM_DPICHANGED`:** `HFONT`, `HICON` y los íconos de bandeja anteriores ahora se liberan únicamente después de aplicar los nuevos con `WM_SETFONT`, `WM_SETICON` y `Shell_NotifyIconW`.
+* **Temporización de inyección en `worker`:** se evita emitir `UPDATE` y `UP` en el mismo milisegundo al concluir la fase `Settling`, y el bucle de física aplica *throttling* a ~125 Hz ante ruedas de alta resolución drenando `EVENT_QUEUE` sin saturar `InjectSyntheticPointerInput`.
+* ***Re-pinch* con baja sensibilidad o micro-deltas:** al alcanzar el borde del segmento durante un gesto activo, se conserva `target_log` para que sucesivas muescas pequeñas acumulen excedente hasta disparar *re-pinch*.
+* **Cancelación y botón sostenido en `WH_MOUSE_LL`:** se añadió una bandera atómica `CANCEL_PENDING` inmune a saturación de `SpscQueue` (además de reservar 4 ranuras para eventos de control al encolar rueda), `ButtonTriggerMachine::cancel_hold()` suprime el `UP` huérfano tras un reset externo y la rueda con disparador de botón también evalúa exclusión/UIPI bajo el cursor.
+* **Persistencia atómica de `config.ini` y `autostart`:** las escrituras usan archivo temporal y `rename`; `update_autostart_setting` actualiza o inserta `autostart` dentro de `[general]` (no al final del archivo); y al arrancar se corrigen rutas obsoletas o entradas residuales del Registro.
+* **Detección de apps UWP/MSIX, rutas largas y caché de ventanas:** `window_watch` y `--diagnose` resuelven el proceso hijo `CoreWindow` tras `ApplicationFrameHost.exe`, amplían el buffer a 1024 unidades UTF-16 y usan un caché lock-free de 8 ranuras validado por `(HWND, PID)`.
+* **Consistencia de idiomas y errores visibles:** warnings de `Config::parse_ini` y errores de `ParsedHotkey::parse` en inglés uniforme para `--diagnose`; errores de arranque, guardado, recarga y apertura de `config.ini` mostrados en `MessageBoxW` localizados en build `release`.
+* **Serialización de pruebas:** los tests que instalan el singleton `MouseHook` ahora se serializan mediante mutex de pruebas para evitar condiciones de carrera.
+
+### Mejorado
+* **Campo multilínea de "Apps excluidas" con ajuste de línea:** el recuadro de `excluded_apps` ocupa el ancho completo de la ventana (~4–5 líneas visibles con scroll vertical y *word wrap* automático), `AppFilter::from_list_str` acepta saltos de línea (`\r`/`\n`) filtrando caracteres de control y la ventana se amplió a `500 × 474` px lógicos para evitar recortes en etiquetas en inglés.
+* **Validación y accesibilidad en Configuración:** validación explícita de rangos con mensaje específico y foco en el campo erróneo, aviso de conflicto de atajo en el idioma recién guardado, mnemónicos (`&Guardar`, `&Cancelar`, `&Restablecer`), soporte `Ctrl+A` en campos `EDIT`, verificación de `BN_CLICKED` y sincronización del checkbox de autoinicio con la bandeja.
+* **Empaquetado, DPI y metadatos:** se añadió `README.es.md` al instalador Inno Setup, se eliminaron los íconos no usados `2..5` de `assets/dualzoom.rc`, `build.rs` genera `dualzoom.manifest` sincronizado con `Cargo.toml` y falla de forma explícita si no puede incrustar recursos, `WM_SETTINGCHANGE` se filtra a `ImmersiveColorSet`, los tamaños de ícono y `SM_CXDRAG` usan `GetSystemMetricsForDpi`, `LanguageSetting::parse` acepta prefijos `es-`/`en-` y CLI admite `--backend=<valor>`.
+
 ## [1.0.0] — 2026-12-19
 
 ### Corregido

@@ -203,6 +203,7 @@ impl WorkerHandle {
         let wake_event = Arc::new(OwnedHandle::create_auto_reset_event()?);
 
         hook::event_queue().drain();
+        let _ = hook::take_cancel_pending();
         hook::set_gesture_active_hint(false);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -389,24 +390,37 @@ fn worker_loop(
     let mut timeout_ms = config.gesture_timeout_ms.clamp(50, 2000);
     let mut sm = GestureStateMachine::new(timeout_ms);
     let mut physics: Option<PinchPhysics> = None;
-    let mut last_tick = Instant::now();
+    let mut last_frame_time = Instant::now();
+    let mut timer_armed = false;
 
     while !stop_flag.load(Ordering::Acquire) {
-        if !sm.is_active() {
-            frame_timer.cancel_timer();
+        let timer_fired = if !sm.is_active() {
+            if timer_armed {
+                frame_timer.cancel_timer();
+                timer_armed = false;
+            }
             // Reposo real: 0% CPU hasta recibir un evento del hook o señal de parada.
             // SAFETY: `wake_event` permanece vivo durante toda la ejecución de `worker_loop`.
             unsafe {
                 WaitForSingleObject(wake_event.raw(), INFINITE);
             }
-            last_tick = Instant::now();
+            last_frame_time = Instant::now();
+            false
         } else {
-            let _ = frame_timer.arm_relative_ms(FRAME_INTERVAL_MS);
+            if !timer_armed {
+                let _ = frame_timer.arm_relative_ms(FRAME_INTERVAL_MS);
+                timer_armed = true;
+            }
             let handles = [wake_event.raw(), frame_timer.raw()];
             // SAFETY: Ambos handles son válidos y no nulos durante todo `worker_loop`.
             let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-            let _ = wait_res == WAIT_OBJECT_0;
-        }
+            if wait_res == WAIT_OBJECT_0 + 1 {
+                timer_armed = false;
+                true
+            } else {
+                false
+            }
+        };
 
         if stop_flag.load(Ordering::Acquire) {
             break;
@@ -446,9 +460,16 @@ fn worker_loop(
 
         let now = Instant::now();
         let now_ms = start_epoch.elapsed().as_millis() as u64;
-        let dt_ms =
-            (now.saturating_duration_since(last_tick).as_secs_f32() * 1000.0).clamp(1.0, 50.0);
-        last_tick = now;
+
+        // 0. Revisar cancelación atómica dedicada (inmune a saturación de `EVENT_QUEUE`).
+        if hook::take_cancel_pending() && sm.on_external_cancel() {
+            injector.cancel();
+            physics = None;
+            hook::set_gesture_active_hint(false);
+            if config.verbose {
+                println!("[worker] Active -> Idle (external cancel)");
+            }
+        }
 
         // 1. Drenar todos los eventos acumulados en el ring buffer lock-free.
         let mut began_this_iteration = false;
@@ -487,16 +508,6 @@ fn worker_loop(
                                 config.verbose,
                                 "trigger button released",
                             );
-                        }
-                    }
-                }
-                HookEvent::Cancel => {
-                    if sm.on_external_cancel() {
-                        injector.cancel();
-                        physics = None;
-                        hook::set_gesture_active_hint(false);
-                        if config.verbose {
-                            println!("[worker] Active -> Idle (external cancel)");
                         }
                     }
                 }
@@ -539,7 +550,9 @@ fn worker_loop(
                             Err(err) => {
                                 let _ = sm.on_external_cancel();
                                 hook::set_gesture_active_hint(false);
-                                eprintln!("[worker] Failed to start injection: {err}");
+                                if config.verbose {
+                                    eprintln!("[worker] Failed to start injection: {err}");
+                                }
                             }
                         }
                     }
@@ -558,7 +571,28 @@ fn worker_loop(
         // 2. Evaluar estado del gesto y emitir frame interpolado si sigue activo.
         // Si acabamos de emitir DOWN en este mismo instante, dejamos 1 tick (~8 ms) antes del
         // primer UPDATE para garantizar timestamps Win32 estrictamente crecientes.
-        if sm.is_active() && !began_this_iteration {
+        if began_this_iteration {
+            last_frame_time = now;
+        } else if sm.is_active() {
+            if hook::is_escape_down() {
+                let _ = sm.on_external_cancel();
+                injector.cancel();
+                physics = None;
+                hook::set_gesture_active_hint(false);
+                if config.verbose {
+                    println!("[worker] Active -> Idle (aborted by Esc)");
+                }
+                continue;
+            }
+
+            let elapsed_since_frame_ms = now.saturating_duration_since(last_frame_time).as_millis();
+            if !timer_fired && elapsed_since_frame_ms < FRAME_INTERVAL_MS as u128 {
+                continue;
+            }
+            let dt_ms = (now.saturating_duration_since(last_frame_time).as_secs_f32() * 1000.0)
+                .clamp(1.0, 50.0);
+            last_frame_time = now;
+
             let has_pending = physics
                 .as_ref()
                 .is_some_and(PinchPhysics::has_pending_motion);
@@ -567,7 +601,7 @@ fn worker_loop(
             let tick = sm.on_tick(
                 now_ms,
                 hook::is_trigger_held(config.trigger),
-                hook::is_escape_down(),
+                false,
                 settle_ms,
                 has_pending,
             );
@@ -579,7 +613,9 @@ fn worker_loop(
                         if let Err(err) =
                             apply_physics_action(&mut injector, action, config.verbose)
                         {
-                            eprintln!("[worker] Injection error: {err}; canceling gesture");
+                            if config.verbose {
+                                eprintln!("[worker] Injection error: {err}; canceling gesture");
+                            }
                             injector.cancel();
                             let _ = sm.on_external_cancel();
                             physics = None;
@@ -593,12 +629,18 @@ fn worker_loop(
                         if let Err(err) =
                             apply_physics_action(&mut injector, action, config.verbose)
                         {
-                            eprintln!("[worker] Injection error while settling: {err}; canceling");
+                            if config.verbose {
+                                eprintln!(
+                                    "[worker] Injection error while settling: {err}; canceling"
+                                );
+                            }
                             injector.cancel();
                             let _ = sm.on_external_cancel();
                             physics = None;
                             hook::set_gesture_active_hint(false);
-                        } else if !phys.has_pending_motion() {
+                        } else if action == PhysicsAction::NoChange && !phys.has_pending_motion() {
+                            // Solo cerrar en esta iteración si no emitimos un UPDATE arriba,
+                            // respetando ~1 tick entre UPDATE y UP.
                             sm.finish_settling_now();
                             finish_gesture_safely(
                                 &mut injector,
@@ -646,6 +688,7 @@ mod tests {
 
     #[test]
     fn worker_and_mouse_hook_raii_lifecycle() {
+        let _guard = hook::test_hook_lock();
         let worker = WorkerHandle::spawn(WorkerConfig::new(BackendSetting::Auto, false))
             .expect("WorkerHandle debe iniciar con backend auto y high-res timer");
         let hook = MouseHook::install(worker.wake_event_handle(), TriggerKind::Alt)

@@ -24,10 +24,6 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/dualzoom.rc");
     println!("cargo:rerun-if-changed=assets/dualzoom.manifest");
     println!("cargo:rerun-if-changed=assets/icons/app.ico");
-    println!("cargo:rerun-if-changed=assets/icons/tray_light.ico");
-    println!("cargo:rerun-if-changed=assets/icons/tray_dark.ico");
-    println!("cargo:rerun-if-changed=assets/icons/tray_light_paused.ico");
-    println!("cargo:rerun-if-changed=assets/icons/tray_dark_paused.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -39,8 +35,9 @@ fn main() {
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
-    // Generar `version.h` para mantener `assets/dualzoom.rc` sincronizado con `Cargo.toml`.
-    let version_header = write_version_header(&out_dir);
+    // Generar manifest y `version.h` sincronizados con `Cargo.toml`.
+    let synced_manifest = write_synced_manifest(&manifest_dir, &out_dir);
+    let version_header = write_version_header(&out_dir, synced_manifest.as_deref());
 
     // Ruta 1: compilador de recursos nativo del SDK si existe en el sistema (MSVC / CI / MSYS2).
     if rc_path.exists() {
@@ -94,12 +91,17 @@ fn main() {
     }
 
     // Ruta 2: emisor COFF `.rsrc` en Rust puro (cero herramientas externas).
-    match emit_pure_rust_coff_resources(&manifest_dir, &out_dir, &target_arch) {
+    match emit_pure_rust_coff_resources(
+        &manifest_dir,
+        &out_dir,
+        &target_arch,
+        synced_manifest.as_deref(),
+    ) {
         Ok(obj_path) => {
             println!("cargo:rustc-link-arg-bins={}", obj_path.display());
         }
         Err(err) => {
-            println!("cargo:warning=No se pudieron incrustar recursos Win32: {err}");
+            panic!("Failed to embed Win32 resources: {err}");
         }
     }
 }
@@ -178,13 +180,15 @@ fn emit_pure_rust_coff_resources(
     manifest_dir: &Path,
     out_dir: &Path,
     target_arch: &str,
+    synced_manifest: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let ico_path = manifest_dir.join("assets").join("icons").join("app.ico");
-    let manifest_path = manifest_dir.join("assets").join("dualzoom.manifest");
+    let fallback_manifest = manifest_dir.join("assets").join("dualzoom.manifest");
+    let manifest_path = synced_manifest.unwrap_or(&fallback_manifest);
 
     let ico_bytes =
         fs::read(&ico_path).map_err(|e| format!("error leyendo '{}': {e}", ico_path.display()))?;
-    let manifest_bytes = fs::read(&manifest_path)
+    let manifest_bytes = fs::read(manifest_path)
         .map_err(|e| format!("error leyendo '{}': {e}", manifest_path.display()))?;
 
     let (icon_frames, group_icon_data) = parse_ico_for_pe(&ico_bytes)?;
@@ -286,10 +290,44 @@ fn parse_pkg_version() -> (String, u16, u16, u16) {
     (ver_str, major, minor, patch)
 }
 
-fn write_version_header(out_dir: &Path) -> bool {
+fn write_synced_manifest(manifest_dir: &Path, out_dir: &Path) -> Option<PathBuf> {
+    let (_, major, minor, patch) = parse_pkg_version();
+    let src_path = manifest_dir.join("assets").join("dualzoom.manifest");
+    let raw = fs::read_to_string(&src_path).ok()?;
+    let target_ver = format!("{major}.{minor}.{patch}.0");
+    // Reemplaza únicamente el `version="..."` dentro de `<assemblyIdentity ...>`.
+    let updated = if let Some(id_idx) = raw.find("<assemblyIdentity") {
+        let after_id = &raw[id_idx..];
+        if let Some(ver_rel) = after_id.find("version=\"") {
+            let start = id_idx + ver_rel + "version=\"".len();
+            if let Some(end_rel) = raw[start..].find('"') {
+                let mut out = String::with_capacity(raw.len() + 8);
+                out.push_str(&raw[..start]);
+                out.push_str(&target_ver);
+                out.push_str(&raw[start + end_rel..]);
+                out
+            } else {
+                raw
+            }
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    let out_path = out_dir.join("dualzoom.manifest");
+    fs::write(&out_path, updated).ok()?;
+    Some(out_path)
+}
+
+fn write_version_header(out_dir: &Path, synced_manifest: Option<&Path>) -> bool {
     let (ver_str, major, minor, patch) = parse_pkg_version();
-    let header =
+    let mut header =
         format!("#define DZ_VER_NUM {major},{minor},{patch},0\n#define DZ_VER_STR \"{ver_str}\"\n");
+    if let Some(mp) = synced_manifest {
+        let escaped = mp.to_string_lossy().replace('\\', "/");
+        header.push_str(&format!("#define DZ_MANIFEST_PATH \"{escaped}\"\n"));
+    }
     fs::write(out_dir.join("version.h"), header).is_ok()
 }
 

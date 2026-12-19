@@ -91,13 +91,38 @@ fn attach_parent_console_if_needed() {
 }
 
 #[cfg(target_os = "windows")]
+fn show_startup_error(msg: &str) {
+    eprintln!("{msg}");
+    #[cfg(not(debug_assertions))]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let title: Vec<u16> = "DualZoom"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let text: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: Ambas cadenas UTF-16 están terminadas en nulo.
+        unsafe {
+            MessageBoxW(
+                ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn run_windows(opts: RunOptions) -> ExitCode {
     if opts.verbose {
         let _ = install_ctrl_handler();
     }
 
     if let Err(err) = dpi::enable_per_monitor_v2() {
-        eprintln!("Failed to enable PerMonitorV2 DPI awareness: {err}");
+        show_startup_error(&format!(
+            "Failed to enable PerMonitorV2 DPI awareness: {err}"
+        ));
         return ExitCode::FAILURE;
     }
 
@@ -113,7 +138,7 @@ fn run_windows(opts: RunOptions) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(err) => {
-            eprintln!("Failed to acquire single-instance mutex: {err}");
+            show_startup_error(&format!("Failed to acquire single-instance mutex: {err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -121,14 +146,14 @@ fn run_windows(opts: RunOptions) -> ExitCode {
     let loaded = match paths::load_or_create_config() {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("{err}");
+            show_startup_error(&err);
             return ExitCode::FAILURE;
         }
     };
 
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, IsDialogMessageW, MSG, TranslateMessage,
+        DispatchMessageW, GetMessageW, MSG, TranslateMessage,
     };
 
     // SAFETY: `GetCurrentThreadId` no tiene precondiciones.
@@ -138,7 +163,7 @@ fn run_windows(opts: RunOptions) -> ExitCode {
     let host = match TrayHost::start(loaded.config.clone(), opts.backend_override, opts.verbose) {
         Ok(h) => h,
         Err(err) => {
-            eprintln!("Failed to start DualZoom: {err}");
+            show_startup_error(&format!("Failed to start DualZoom: {err}"));
             MAIN_THREAD_ID.store(0, Ordering::Release);
             return ExitCode::FAILURE;
         }
@@ -182,13 +207,8 @@ fn run_windows(opts: RunOptions) -> ExitCode {
             }
             break;
         }
-        let dlg_hwnd = settings_window::active_hwnd();
-        if !dlg_hwnd.is_null() {
-            // SAFETY: Permite navegación nativa con Tab, Enter y Esc cuando la ventana de
-            // configuración está abierta.
-            if unsafe { IsDialogMessageW(dlg_hwnd, &msg) } != 0 {
-                continue;
-            }
+        if settings_window::handle_dialog_message(&msg) {
+            continue;
         }
         // SAFETY: `msg` proviene directamente de `GetMessageW`.
         unsafe {

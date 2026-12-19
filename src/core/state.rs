@@ -57,6 +57,9 @@ enum ButtonPhase {
     },
     Zooming,
     PassedThrough,
+    /// Un reset externo ocurrió mientras el botón seguía presionado: suprimir el próximo `UP`
+    /// huérfano para evitar menús contextuales o acciones espurias.
+    SwallowNextUp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +85,8 @@ pub enum ButtonUpAction {
     ReinjectClick(MouseButton),
     /// Se usó como modificador de zoom: suprimir `UP` y finalizar el gesto de zoom.
     SuppressEndZoom,
+    /// Suprimir un `UP` huérfano tras cancelación externa (`Pending`/`Zooming`).
+    SuppressOnly,
 }
 
 /// Máquina de estados pura para disparadores basados en botones del ratón.
@@ -115,13 +120,34 @@ impl ButtonTriggerMachine {
         )
     }
 
+    #[cfg(test)]
     pub fn reset(&mut self) {
         self.phase = ButtonPhase::Released;
     }
 
+    /// Actualiza el umbral de arrastre en píxeles físicos (p. ej. tras cambio de DPI).
+    pub fn set_drag_threshold_px(&mut self, drag_threshold_px: i32) {
+        self.drag_threshold_px = if drag_threshold_px < 2 {
+            2
+        } else {
+            drag_threshold_px
+        };
+    }
+
+    /// Cancela una retención activa (`Pending`/`Zooming`) marcando `SwallowNextUp` para evitar
+    /// que un `UP` huérfano llegue a la aplicación al soltar físicamente el botón.
+    pub fn cancel_hold(&mut self) {
+        self.phase = match self.phase {
+            ButtonPhase::Pending { .. } | ButtonPhase::Zooming => ButtonPhase::SwallowNextUp,
+            ButtonPhase::Released | ButtonPhase::PassedThrough | ButtonPhase::SwallowNextUp => {
+                ButtonPhase::Released
+            }
+        };
+    }
+
     pub fn on_button_down(&mut self, x: i32, y: i32) -> ButtonDownAction {
         match self.phase {
-            ButtonPhase::Released => {
+            ButtonPhase::Released | ButtonPhase::SwallowNextUp => {
                 self.phase = ButtonPhase::Pending {
                     down_x: x,
                     down_y: y,
@@ -157,7 +183,9 @@ impl ButtonTriggerMachine {
                 true
             }
             ButtonPhase::Zooming => true,
-            ButtonPhase::Released | ButtonPhase::PassedThrough => false,
+            ButtonPhase::Released | ButtonPhase::PassedThrough | ButtonPhase::SwallowNextUp => {
+                false
+            }
         }
     }
 
@@ -174,6 +202,10 @@ impl ButtonTriggerMachine {
             ButtonPhase::PassedThrough => {
                 self.phase = ButtonPhase::Released;
                 ButtonUpAction::PassThrough
+            }
+            ButtonPhase::SwallowNextUp => {
+                self.phase = ButtonPhase::Released;
+                ButtonUpAction::SuppressOnly
             }
             ButtonPhase::Released => ButtonUpAction::PassThrough,
         }
@@ -526,6 +558,47 @@ mod tests {
             ButtonMoveAction::ReinjectDown(MouseButton::Rmb)
         );
         assert!(!bm.on_wheel());
+        assert_eq!(
+            bm.on_button_up(MouseButton::Rmb),
+            ButtonUpAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn cancel_hold_swallows_orphaned_up_and_recovers_on_next_down() {
+        let mut bm = ButtonTriggerMachine::new(5);
+
+        // Cancelación durante Pending suprime el UP huérfano.
+        assert_eq!(
+            bm.on_button_down(100, 100),
+            ButtonDownAction::SuppressPending
+        );
+        bm.cancel_hold();
+        assert!(!bm.is_holding_for_zoom());
+        assert!(!bm.on_wheel());
+        assert_eq!(
+            bm.on_mouse_move(MouseButton::Rmb, 200, 200),
+            ButtonMoveAction::None
+        );
+        assert_eq!(
+            bm.on_button_up(MouseButton::Rmb),
+            ButtonUpAction::SuppressOnly
+        );
+        assert_eq!(
+            bm.on_button_up(MouseButton::Rmb),
+            ButtonUpAction::PassThrough
+        );
+
+        // Cancelación durante Zooming seguida de un nuevo DOWN (si el UP se perdió) se recupera.
+        assert_eq!(bm.on_button_down(10, 10), ButtonDownAction::SuppressPending);
+        assert!(bm.on_wheel());
+        bm.cancel_hold();
+        assert_eq!(bm.on_button_down(20, 20), ButtonDownAction::SuppressPending);
+        assert_eq!(
+            bm.on_button_up(MouseButton::Rmb),
+            ButtonUpAction::ReinjectClick(MouseButton::Rmb)
+        );
+        bm.reset();
         assert_eq!(
             bm.on_button_up(MouseButton::Rmb),
             ButtonUpAction::PassThrough

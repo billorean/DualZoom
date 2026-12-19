@@ -14,10 +14,10 @@ impl AppFilter {
         }
     }
 
-    /// Construye el filtro desde una lista separada por comas o punto y coma.
+    /// Construye el filtro desde una lista separada por comas, punto y coma o saltos de línea.
     pub fn from_list_str(raw: &str) -> Self {
         let mut entries = Vec::new();
-        for token in raw.split([',', ';']) {
+        for token in raw.split([',', ';', '\r', '\n']) {
             if let Some(norm) = normalize_exe_name(token) {
                 if !entries.contains(&norm) {
                     entries.push(norm);
@@ -73,7 +73,8 @@ impl AppFilter {
 }
 
 fn normalize_exe_name(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    let cleaned = raw.chars().filter(|c| !c.is_control()).collect::<String>();
+    let trimmed = cleaned.trim().trim_matches('"').trim_matches('\'').trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -154,6 +155,21 @@ mod tests {
         );
         assert_eq!(filter.entries(), &["acad.exe", "blender.exe", "etabs.exe"]);
         assert_eq!(filter.to_list_string(), "acad.exe, blender.exe, etabs.exe");
+    }
+
+    #[test]
+    fn parses_multiline_lists_and_strips_control_chars() {
+        let filter = AppFilter::from_list_str(
+            "acad.exe\r\nblender.exe,\n\"C:\\Apps\\sketchup.exe\";\tetabs.exe\r\nACAD.EXE\n",
+        );
+        assert_eq!(
+            filter.entries(),
+            &["acad.exe", "blender.exe", "sketchup.exe", "etabs.exe"]
+        );
+        assert_eq!(
+            filter.to_list_string(),
+            "acad.exe, blender.exe, sketchup.exe, etabs.exe"
+        );
     }
 
     #[test]

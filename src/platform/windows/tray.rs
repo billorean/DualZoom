@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -8,6 +9,7 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW, ShellExecuteW,
@@ -16,13 +18,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, FindWindowW,
     GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HMENU,
-    LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMSUSPEND,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
-    SW_SHOWNORMAL, SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, UnregisterClassW, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CONTEXTMENU, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_MBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
+    LR_DEFAULTCOLOR, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MessageBoxW, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL, SetForegroundWindow, SetMenuDefaultItem,
+    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    UnregisterClassW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DPICHANGED, WM_ENDSESSION,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_MBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
 };
 
 use super::WinError;
@@ -208,11 +211,51 @@ struct TrayIcons {
     dark_paused: Option<OwnedIcon>,
 }
 
+fn tray_icon_size_for_window(hwnd: HWND) -> i32 {
+    if !hwnd.is_null() {
+        // SAFETY: `GetDpiForWindow` y `GetSystemMetricsForDpi` no tienen precondiciones de memoria.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi > 0 {
+            return unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.clamp(16, 48);
+        }
+    }
+    // SAFETY: Respaldo al DPI de sistema si `hwnd` aún no devuelve DPI.
+    unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 48)
+}
+
+fn is_immersive_color_set(l_param: LPARAM) -> bool {
+    if l_param == 0 {
+        return true;
+    }
+    const TARGET: &[u8] = b"ImmersiveColorSet";
+    let ptr = l_param as *const u16;
+    // SAFETY: En `WM_SETTINGCHANGE`, `l_param != 0` apunta a una cadena UTF-16 terminada en nulo.
+    for (i, &b) in TARGET.iter().enumerate() {
+        let ch = unsafe { *ptr.add(i) };
+        if ch != b as u16 {
+            return false;
+        }
+    }
+    unsafe { *ptr.add(TARGET.len()) == 0 }
+}
+
+fn show_warning_box(hwnd: HWND, title: &str, text: &str) {
+    let title_w = to_wide_nul(title);
+    let text_w = to_wide_nul(text);
+    // SAFETY: `title_w` y `text_w` están terminadas en nulo.
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            text_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
 impl TrayIcons {
-    fn load_for_current_dpi() -> Self {
-        // SAFETY: `GetSystemMetrics(SM_CXSMICON)` devuelve el tamaño exacto de ícono pequeño
-        // ajustado al DPI (16 px al 100%, 20 px al 125%, 24 px al 150%, 32 px al 200%).
-        let px = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 48);
+    fn load_for_px(px: i32) -> Self {
+        let px = px.clamp(16, 48);
         Self {
             light: OwnedIcon::from_ico_bytes(ICO_TRAY_LIGHT, px),
             dark: OwnedIcon::from_ico_bytes(ICO_TRAY_DARK, px),
@@ -297,7 +340,13 @@ struct AppState {
     verbose: bool,
     lang: Lang,
     is_light_taskbar: bool,
+    tray_icon_px: i32,
     tray_added: bool,
+}
+
+enum ReloadOutcome {
+    Ok { conflict: bool, lang: Lang },
+    Err { lang: Lang },
 }
 
 impl AppState {
@@ -373,10 +422,10 @@ impl AppState {
         }
     }
 
-    /// Recarga `config.ini` en caliente. Devuelve `true` si hubo conflicto al registrar `pause_hotkey`.
-    fn on_reload_config(&mut self) -> bool {
+    /// Recarga `config.ini` en caliente.
+    fn on_reload_config(&mut self) -> ReloadOutcome {
         let Ok(loaded) = paths::load_or_create_config() else {
-            return false;
+            return ReloadOutcome::Err { lang: self.lang };
         };
 
         self.config = loaded.config;
@@ -411,51 +460,51 @@ impl AppState {
         let _ = autostart::set_enabled(self.config.autostart);
 
         self.refresh_tray_icon();
-        hotkey_conflict
-    }
-
-    fn on_open_settings(&self) {
-        settings_window::open_or_focus(self.hwnd, &self.config, self.lang);
-    }
-
-    fn on_open_config(&self) {
-        let Ok(loaded) = paths::load_or_create_config() else {
-            return;
-        };
-        let op = to_wide_nul("open");
-        let file = to_wide_nul(&loaded.path.to_string_lossy());
-        // SAFETY: Abre `config.ini` con el editor predeterminado del usuario.
-        unsafe {
-            ShellExecuteW(
-                self.hwnd,
-                op.as_ptr(),
-                file.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                SW_SHOWNORMAL,
-            );
+        ReloadOutcome::Ok {
+            conflict: hotkey_conflict,
+            lang: self.lang,
         }
     }
 
-    fn on_toggle_autostart(&mut self) {
+    fn settings_open_params(&self) -> (HWND, Config, Lang) {
+        (self.hwnd, self.config.clone(), self.lang)
+    }
+
+    fn on_toggle_autostart(&mut self) -> Option<bool> {
         let new_state = !autostart::is_enabled();
         if autostart::set_enabled(new_state).is_ok() {
             self.config.autostart = new_state;
             let _ = paths::update_autostart_setting(new_state);
+            Some(new_state)
+        } else {
+            None
         }
     }
 
-    fn on_theme_or_dpi_changed(&mut self) {
-        self.is_light_taskbar = is_taskbar_light_theme();
-        self.icons = TrayIcons::load_for_current_dpi();
+    fn on_theme_or_dpi_changed(&mut self, forced_dpi: Option<u32>) {
+        let new_light = is_taskbar_light_theme();
+        let new_px = if let Some(dpi) = forced_dpi {
+            // SAFETY: `GetSystemMetricsForDpi` no tiene precondiciones de memoria.
+            unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi.clamp(72, 384)) }.clamp(16, 48)
+        } else {
+            tray_icon_size_for_window(self.hwnd)
+        };
+        if new_light == self.is_light_taskbar && new_px == self.tray_icon_px {
+            return;
+        }
+        self.is_light_taskbar = new_light;
+        self.tray_icon_px = new_px;
+        let new_icons = TrayIcons::load_for_px(new_px);
+        let _old_icons = std::mem::replace(&mut self.icons, new_icons);
         self.refresh_tray_icon();
+        // `_old_icons` se destruye solo después de actualizar el ícono en la bandeja.
     }
 
-    fn show_context_menu(&self) {
+    fn build_context_menu(&self) -> Option<(HWND, PopupMenuGuard)> {
         // SAFETY: `CreatePopupMenu` no tiene precondiciones de memoria.
         let raw_menu = unsafe { CreatePopupMenu() };
         if raw_menu.is_null() {
-            return;
+            return None;
         }
         let menu = PopupMenuGuard(raw_menu);
         let s = self.strings();
@@ -500,21 +549,7 @@ impl AppState {
         append_menu_separator(menu.0);
         append_menu_item(menu.0, MF_STRING, IDM_EXIT, s.menu_exit);
 
-        let pt = dpi::cursor_position().unwrap_or_default();
-        // SAFETY: Patrón oficial Win32 (`SetForegroundWindow` + `TrackPopupMenuEx` + `WM_NULL`)
-        // para garantizar que el menú se cierre al hacer clic fuera.
-        unsafe {
-            SetForegroundWindow(self.hwnd);
-            TrackPopupMenuEx(
-                menu.0,
-                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
-                pt.x,
-                pt.y,
-                self.hwnd,
-                ptr::null(),
-            );
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
-        }
+        Some((self.hwnd, menu))
     }
 }
 
@@ -538,7 +573,7 @@ pub struct TrayHost {
     hwnd: HWND,
     hinstance: HINSTANCE,
     wts_registered: bool,
-    state: Option<Box<AppState>>,
+    state: Option<Box<RefCell<AppState>>>,
 }
 
 impl TrayHost {
@@ -604,9 +639,13 @@ impl TrayHost {
         // SAFETY: `RegisterWindowMessageW` acepta cualquier cadena UTF-16 terminada en nulo.
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
 
-        // Sincronizar autostart inicial si config.ini lo solicita.
-        if config.autostart && !autostart::is_enabled() {
-            let _ = autostart::set_enabled(true);
+        // Sincronizar autostart inicial con config.ini (actualiza rutas movidas y limpia si false).
+        if config.autostart {
+            if !autostart::is_pointing_to_current_exe() {
+                let _ = autostart::set_enabled(true);
+            }
+        } else if autostart::is_enabled() {
+            let _ = autostart::set_enabled(false);
         }
 
         let pause_hotkey = match ParsedHotkey::parse(&config.pause_hotkey) {
@@ -651,12 +690,13 @@ impl TrayHost {
         };
 
         let lang = Lang::resolve(config.language, locale::detect_system_lang());
-        let mut state = Box::new(AppState {
+        let tray_icon_px = tray_icon_size_for_window(hwnd);
+        let mut inner = AppState {
             _mouse_hook: mouse_hook,
             _window_watcher: window_watcher,
             worker,
             pause_hotkey,
-            icons: TrayIcons::load_for_current_dpi(),
+            icons: TrayIcons::load_for_px(tray_icon_px),
             hwnd,
             taskbar_created_msg,
             config,
@@ -664,14 +704,15 @@ impl TrayHost {
             verbose,
             lang,
             is_light_taskbar: is_taskbar_light_theme(),
+            tray_icon_px,
             tray_added: false,
-        });
+        };
+        inner.add_tray_icon();
 
-        state.add_tray_icon();
-
-        let state_ptr = (&mut *state as *mut AppState) as isize;
-        // SAFETY: `state` vive en heap (`Box`) y el puntero se borra a `0` en `TrayHost::drop`
-        // antes de llamar a `DestroyWindow` y liberar `state`.
+        let state = Box::new(RefCell::new(inner));
+        let state_ptr = (&*state as *const RefCell<AppState>) as isize;
+        // SAFETY: `state` vive en heap (`Box<RefCell<AppState>>`) y el puntero se borra a `0`
+        // en `TrayHost::drop` antes de llamar a `DestroyWindow` y liberar `state`.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
         }
@@ -688,6 +729,7 @@ impl TrayHost {
         self.state
             .as_ref()
             .expect("TrayHost state siempre inicializado")
+            .borrow()
             .worker
             .active_backend()
     }
@@ -696,6 +738,7 @@ impl TrayHost {
         self.state
             .as_ref()
             .expect("TrayHost state siempre inicializado")
+            .borrow()
             .lang
     }
 }
@@ -712,8 +755,10 @@ impl Drop for TrayHost {
             }
         }
 
-        if let Some(mut state) = self.state.take() {
-            state.remove_tray_icon();
+        if let Some(state) = self.state.take() {
+            if let Ok(mut inner) = state.try_borrow_mut() {
+                inner.remove_tray_icon();
+            }
             // `state` cae aquí en orden seguro: hook → watcher → worker → hotkey → icons.
             drop(state);
         }
@@ -758,40 +803,72 @@ unsafe extern "system" fn tray_wnd_proc(
     w_param: WPARAM,
     l_param: LPARAM,
 ) -> LRESULT {
-    // SAFETY: `GWLP_USERDATA` contiene `0` o un `*mut AppState` válido durante el bucle de mensajes.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
+    // SAFETY: `GWLP_USERDATA` contiene `0` o un `*const RefCell<AppState>` válido durante el bucle.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<AppState>;
 
     if !ptr.is_null() {
-        // SAFETY: `tray_wnd_proc` corre únicamente en el hilo UI dueño de `TrayHost`.
-        let state = unsafe { &mut *ptr };
+        // SAFETY: `tray_wnd_proc` corre únicamente en el hilo UI; `RefCell` previene aliasing UB
+        // ante mensajes reentrantes de `TrackPopupMenuEx`, `MessageBoxW` o `ShellExecuteW`.
+        let cell = unsafe { &*ptr };
 
-        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-            // `explorer.exe` se reinició: restaurar el ícono en bandeja automáticamente.
-            state.tray_added = false;
-            state.add_tray_icon();
+        let is_taskbar_created = cell
+            .try_borrow()
+            .is_ok_and(|s| s.taskbar_created_msg != 0 && msg == s.taskbar_created_msg);
+        if is_taskbar_created {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.tray_added = false;
+                state.add_tray_icon();
+            }
             return 0;
         }
 
         match msg {
             WM_APP_SETTINGS_SAVED => {
-                let conflict = state.on_reload_config();
-                return if conflict { 1 } else { 0 };
+                let outcome = cell.try_borrow_mut().map(|mut s| s.on_reload_config()).ok();
+                return match outcome {
+                    Some(ReloadOutcome::Ok { conflict: true, .. }) => 1,
+                    _ => 0,
+                };
             }
             WM_APP_SHOW_SETTINGS => {
-                state.on_open_settings();
+                let params = cell.try_borrow().map(|s| s.settings_open_params()).ok();
+                if let Some((owner, cfg, lang)) = params {
+                    settings_window::open_or_focus(owner, &cfg, lang);
+                }
                 return 0;
             }
             WM_TRAY_ICON => {
                 let mouse_msg = (l_param as u32) & 0xFFFF;
                 match mouse_msg {
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
-                        state.show_context_menu();
+                        let built = cell.try_borrow().ok().and_then(|s| s.build_context_menu());
+                        if let Some((owner_hwnd, menu)) = built {
+                            let pt = dpi::cursor_position().unwrap_or_default();
+                            // SAFETY: Ningún préstamo de `AppState` está activo durante el bucle modal.
+                            unsafe {
+                                SetForegroundWindow(owner_hwnd);
+                                TrackPopupMenuEx(
+                                    menu.0,
+                                    TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+                                    pt.x,
+                                    pt.y,
+                                    owner_hwnd,
+                                    ptr::null(),
+                                );
+                                PostMessageW(owner_hwnd, WM_NULL, 0, 0);
+                            }
+                        }
                     }
                     WM_LBUTTONDBLCLK => {
-                        state.on_open_settings();
+                        let params = cell.try_borrow().map(|s| s.settings_open_params()).ok();
+                        if let Some((owner, cfg, lang)) = params {
+                            settings_window::open_or_focus(owner, &cfg, lang);
+                        }
                     }
                     WM_MBUTTONUP => {
-                        state.on_toggle_pause();
+                        if let Ok(mut state) = cell.try_borrow_mut() {
+                            state.on_toggle_pause();
+                        }
                     }
                     _ => {}
                 }
@@ -800,13 +877,84 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_COMMAND => {
                 let cmd_id = w_param & 0xFFFF;
                 match cmd_id {
-                    IDM_SETTINGS => state.on_open_settings(),
-                    IDM_TOGGLE_PAUSE => state.on_toggle_pause(),
-                    IDM_RELOAD_CONFIG => {
-                        let _ = state.on_reload_config();
+                    IDM_SETTINGS => {
+                        let params = cell.try_borrow().map(|s| s.settings_open_params()).ok();
+                        if let Some((owner, cfg, lang)) = params {
+                            settings_window::open_or_focus(owner, &cfg, lang);
+                        }
                     }
-                    IDM_OPEN_CONFIG => state.on_open_config(),
-                    IDM_TOGGLE_AUTOSTART => state.on_toggle_autostart(),
+                    IDM_TOGGLE_PAUSE => {
+                        if let Ok(mut state) = cell.try_borrow_mut() {
+                            state.on_toggle_pause();
+                        }
+                    }
+                    IDM_RELOAD_CONFIG => {
+                        let outcome = cell.try_borrow_mut().map(|mut s| s.on_reload_config()).ok();
+                        match outcome {
+                            Some(ReloadOutcome::Ok {
+                                conflict: true,
+                                lang,
+                            }) => {
+                                let strings = Strings::for_lang(lang);
+                                show_warning_box(
+                                    hwnd,
+                                    strings.settings_hotkey_conflict_title,
+                                    strings.settings_hotkey_conflict_msg,
+                                );
+                            }
+                            Some(ReloadOutcome::Err { lang }) => {
+                                let strings = Strings::for_lang(lang);
+                                show_warning_box(
+                                    hwnd,
+                                    strings.tray_error_title,
+                                    strings.tray_reload_config_error,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    IDM_OPEN_CONFIG => {
+                        let lang = cell.try_borrow().map(|s| s.lang).unwrap_or(Lang::En);
+                        let Ok(loaded) = paths::load_or_create_config() else {
+                            let strings = Strings::for_lang(lang);
+                            show_warning_box(
+                                hwnd,
+                                strings.tray_error_title,
+                                strings.tray_open_config_error,
+                            );
+                            return 0;
+                        };
+                        let op = to_wide_nul("open");
+                        let file = to_wide_nul(&loaded.path.to_string_lossy());
+                        // SAFETY: Abre `config.ini` con el editor predeterminado del usuario.
+                        let res = unsafe {
+                            ShellExecuteW(
+                                hwnd,
+                                op.as_ptr(),
+                                file.as_ptr(),
+                                ptr::null(),
+                                ptr::null(),
+                                SW_SHOWNORMAL,
+                            )
+                        };
+                        if (res as isize) <= 32 {
+                            let strings = Strings::for_lang(lang);
+                            show_warning_box(
+                                hwnd,
+                                strings.tray_error_title,
+                                strings.tray_open_config_error,
+                            );
+                        }
+                    }
+                    IDM_TOGGLE_AUTOSTART => {
+                        let toggled = cell
+                            .try_borrow_mut()
+                            .ok()
+                            .and_then(|mut s| s.on_toggle_autostart());
+                        if let Some(new_state) = toggled {
+                            settings_window::sync_external_autostart(new_state);
+                        }
+                    }
                     IDM_EXIT => {
                         settings_window::close_if_open();
                         hook::force_cancel_and_reset();
@@ -820,11 +968,25 @@ unsafe extern "system" fn tray_wnd_proc(
                 return 0;
             }
             WM_HOTKEY if w_param as i32 == PAUSE_HOTKEY_ID => {
-                state.on_toggle_pause();
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.on_toggle_pause();
+                }
                 return 0;
             }
-            WM_SETTINGCHANGE | WM_DPICHANGED => {
-                state.on_theme_or_dpi_changed();
+            WM_SETTINGCHANGE => {
+                if is_immersive_color_set(l_param) {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        state.on_theme_or_dpi_changed(None);
+                    }
+                }
+                return 0;
+            }
+            WM_DPICHANGED => {
+                let new_dpi = ((w_param & 0xFFFF) as u32).clamp(72, 384);
+                hook::refresh_drag_threshold_for_dpi(new_dpi);
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.on_theme_or_dpi_changed(Some(new_dpi));
+                }
                 return 0;
             }
             WM_WTSSESSION_CHANGE => {
@@ -890,6 +1052,7 @@ mod tests {
 
     #[test]
     fn tray_host_full_raii_lifecycle() {
+        let _guard = hook::test_hook_lock();
         // Usa atajo inocuo para evitar colisión durante pruebas.
         let cfg = Config {
             pause_hotkey: "Ctrl+Alt+Shift+F24".to_string(),

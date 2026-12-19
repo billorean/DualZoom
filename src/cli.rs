@@ -76,6 +76,15 @@ where
                 opts.backend_override = Some(parsed);
                 i += 1;
             }
+            opt if opt.starts_with("--backend=") => {
+                let raw = &opt["--backend=".len()..];
+                if raw.is_empty() {
+                    return Err(CliError::MissingBackendValue);
+                }
+                let parsed = BackendSetting::parse(raw)
+                    .ok_or_else(|| CliError::InvalidBackend(raw.to_string()))?;
+                opts.backend_override = Some(parsed);
+            }
             other => {
                 return Err(CliError::UnknownOption(other.to_string()));
             }
@@ -109,6 +118,14 @@ mod tests {
                 backend_override: Some(BackendSetting::Touchpad),
             })
         );
+        assert_eq!(
+            parse_args(["--backend=touchpad"]).unwrap(),
+            CliCommand::Run(RunOptions {
+                minimized: false,
+                verbose: false,
+                backend_override: Some(BackendSetting::Touchpad),
+            })
+        );
     }
 
     #[test]
@@ -121,8 +138,14 @@ mod tests {
         assert_eq!(err, CliError::MissingBackendValue);
         assert!(err.to_string().contains("Missing value for --backend"));
 
+        let err = parse_args(["--backend="]).unwrap_err();
+        assert_eq!(err, CliError::MissingBackendValue);
+
         let err = parse_args(["--backend", "invalid"]).unwrap_err();
         assert_eq!(err, CliError::InvalidBackend("invalid".to_string()));
         assert!(err.to_string().contains("Invalid backend 'invalid'"));
+
+        let err = parse_args(["--backend=invalid"]).unwrap_err();
+        assert_eq!(err, CliError::InvalidBackend("invalid".to_string()));
     }
 }

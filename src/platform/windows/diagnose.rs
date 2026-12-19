@@ -14,7 +14,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
+    FindWindowExW, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId,
+    WindowFromPoint,
 };
 
 use super::autostart;
@@ -252,6 +253,35 @@ fn probe_pause_hotkey(raw: &str, already_running: bool) -> String {
     }
 }
 
+fn resolve_uwp_child_pid(child_hwnd: HWND, root_hwnd: HWND, root_pid: u32) -> Option<u32> {
+    if !child_hwnd.is_null() && child_hwnd != root_hwnd {
+        let mut child_pid = 0u32;
+        // SAFETY: `child_hwnd` es válido y `child_pid` apunta a un `u32` en stack.
+        unsafe {
+            GetWindowThreadProcessId(child_hwnd, &mut child_pid);
+        }
+        if child_pid != 0 && child_pid != root_pid {
+            return Some(child_pid);
+        }
+    }
+    let cls: Vec<u16> = "Windows.UI.Core.CoreWindow"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Busca una ventana hija `Windows.UI.Core.CoreWindow` dentro del host UWP.
+    let core = unsafe { FindWindowExW(root_hwnd, ptr::null_mut(), cls.as_ptr(), ptr::null()) };
+    if !core.is_null() {
+        let mut core_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(core, &mut core_pid);
+        }
+        if core_pid != 0 && core_pid != root_pid {
+            return Some(core_pid);
+        }
+    }
+    None
+}
+
 fn report_window_status(
     label: &str,
     hwnd: HWND,
@@ -276,43 +306,52 @@ fn report_window_status(
         return;
     }
 
-    // SAFETY: Solicita información mínima del proceso destino.
-    let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if raw_proc.is_null() {
-        // SAFETY: `GetLastError` refleja el fallo inmediato de `OpenProcess`.
-        let err = unsafe { GetLastError() };
-        if err == ERROR_ACCESS_DENIED {
-            println!(
-                "{label}: PID {pid} - access denied (protected/elevated process; uipi_blocked=true)"
-            );
-        } else {
-            println!("{label}: PID {pid} - unable to query (Win32 error {err})");
+    let mut buf = [0u16; 1024];
+    for attempt in 0..2 {
+        // SAFETY: Solicita información mínima del proceso destino.
+        let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw_proc.is_null() {
+            // SAFETY: `GetLastError` refleja el fallo inmediato de `OpenProcess`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ACCESS_DENIED {
+                println!(
+                    "{label}: PID {pid} - access denied (protected/elevated process; uipi_blocked=true)"
+                );
+            } else {
+                println!("{label}: PID {pid} - unable to query (Win32 error {err})");
+            }
+            return;
         }
+        let proc_guard = HandleGuard(raw_proc);
+
+        let mut len = buf.len() as u32;
+        // SAFETY: `proc_guard.0` es válido y `buf` tiene capacidad `len`.
+        let ok = unsafe { QueryFullProcessImageNameW(proc_guard.0, 0, buf.as_mut_ptr(), &mut len) };
+        let (exe_name, is_excluded) = if ok != 0 && len > 0 {
+            let slice = &buf[..(len as usize).min(buf.len())];
+            let full = String::from_utf16_lossy(slice);
+            let base = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
+            if attempt == 0 && base.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+                if let Some(real_pid) = resolve_uwp_child_pid(hwnd, target, pid) {
+                    pid = real_pid;
+                    continue;
+                }
+            }
+            let excl = excluded.is_some_and(|f| f.matches_path_utf16(slice));
+            (base, excl)
+        } else {
+            ("(unknown)".to_string(), false)
+        };
+
+        let target_integrity = integrity::query_process_integrity(proc_guard.0);
+        let uipi_blocked = integrity::is_uipi_blocked(self_rid, target_integrity);
+
+        println!(
+            "{label}: {exe_name} (PID {pid}, integrity={}, excluded={is_excluded}, uipi_blocked={uipi_blocked})",
+            integrity::integrity_label(target_integrity)
+        );
         return;
     }
-    let proc_guard = HandleGuard(raw_proc);
-
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    // SAFETY: `proc_guard.0` es válido y `buf` tiene capacidad `len`.
-    let ok = unsafe { QueryFullProcessImageNameW(proc_guard.0, 0, buf.as_mut_ptr(), &mut len) };
-    let (exe_name, is_excluded) = if ok != 0 && len > 0 {
-        let slice = &buf[..(len as usize).min(buf.len())];
-        let full = String::from_utf16_lossy(slice);
-        let base = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
-        let excl = excluded.is_some_and(|f| f.matches_path_utf16(slice));
-        (base, excl)
-    } else {
-        ("(unknown)".to_string(), false)
-    };
-
-    let target_integrity = integrity::query_process_integrity(proc_guard.0);
-    let uipi_blocked = integrity::is_uipi_blocked(self_rid, target_integrity);
-
-    println!(
-        "{label}: {exe_name} (PID {pid}, integrity={}, excluded={is_excluded}, uipi_blocked={uipi_blocked})",
-        integrity::integrity_label(target_integrity)
-    );
 }
 
 fn read_windows_version_summary() -> String {
