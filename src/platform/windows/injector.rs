@@ -322,12 +322,12 @@ impl Drop for TouchpadInjector {
     }
 }
 
-/// Resuelve el motor efectivo a partir de la preferencia de configuración y las capacidades del SO.
+/// Resuelve el motor efectivo a partir de la preferencia de configuración y las capacidades reales del SO.
 pub fn resolve_backend(setting: BackendSetting) -> PinchBackend {
     match setting {
         BackendSetting::Touch => PinchBackend::Touch,
         BackendSetting::Auto | BackendSetting::Touchpad => {
-            if TouchpadInjector::is_available() {
+            if TouchpadInjector::is_available() && TouchpadInjector::new().is_ok() {
                 PinchBackend::Touchpad
             } else {
                 PinchBackend::Touch
@@ -656,12 +656,21 @@ mod tests {
 
     #[test]
     fn touchpad_injector_raii_lifecycle_if_available() {
+        const ERROR_NOT_SUPPORTED: u32 = 50;
         if TouchpadInjector::is_available() {
-            let injector = TouchpadInjector::new()
-                .expect("CreateSyntheticPointerDevice2(PT_TOUCHPAD) debe inicializar cuando está exportado");
-            assert!(!injector.is_active());
-            assert_eq!(injector.backend(), PinchBackend::Touchpad);
-            drop(injector);
+            match TouchpadInjector::new() {
+                Ok(injector) => {
+                    assert!(!injector.is_active());
+                    assert_eq!(injector.backend(), PinchBackend::Touchpad);
+                    drop(injector);
+                }
+                // Windows Server 2025 exporta el símbolo pero devuelve ERROR_NOT_SUPPORTED (50);
+                // en producción `ActiveInjector::new_for_setting` cae automáticamente a `PT_TOUCH`.
+                Err(err) if err.code == ERROR_NOT_SUPPORTED => {}
+                Err(err) => panic!(
+                    "Error inesperado al crear CreateSyntheticPointerDevice2(PT_TOUCHPAD): {err}"
+                ),
+            }
         }
     }
 }
