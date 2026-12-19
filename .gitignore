@@ -1,4 +1,5 @@
 /target/
+/_local/
 *.res
 *.pdb
 *.exe
