@@ -111,6 +111,12 @@ iscc /DMyAppVersion=1.0.0 /DMyArch=x64 installer\dualzoom.iss
 
 ---
 
+## Development Note
+
+DualZoom was conceived and tested to solve a daily desktop workflow need and developed with AI assistance. All releases are built transparently from source via GitHub Actions with automated tests; code reviews, bug reports, and pull requests—especially around Win32 FFI and ARM64 testing—are welcome.
+
+---
+
 ## License
 
 DualZoom is free software licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) for full terms.
