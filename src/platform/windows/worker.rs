@@ -1,6 +1,6 @@
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -20,10 +20,44 @@ use super::injector::{
 };
 use crate::core::config::{BackendSetting, Config, TriggerKind};
 use crate::core::physics::{PhysicsAction, PhysicsParams, PinchPhysics, SurfaceGeometry};
-use crate::core::state::{GestureStateMachine, TickDecision, WheelDecision};
+use crate::core::state::{
+    GestureStateMachine, TickDecision, TriggerReleaseDecision, WheelDecision,
+};
 use crate::platform::{PinchBackend, PinchInjector, Point2i, Rect2i};
 
-const FRAME_INTERVAL_MS: i64 = 8; // ~125 Hz durante gesto activo
+const FRAME_INTERVAL_MS: i64 = 8; // ~125 Hz during active gesture
+const MAX_SETTLE_WINDOW_MS: u64 = 90;
+const MIN_IMMEDIATE_SETTLE_MS: u64 = 16;
+
+const fn encode_backend(backend: PinchBackend) -> u8 {
+    match backend {
+        PinchBackend::Touch => 0,
+        PinchBackend::Touchpad => 1,
+    }
+}
+
+const fn decode_backend(code: u8) -> PinchBackend {
+    match code {
+        1 => PinchBackend::Touchpad,
+        _ => PinchBackend::Touch,
+    }
+}
+
+fn compute_settle_window_ms(
+    smoothing_ms: u32,
+    began_this_iteration: bool,
+    has_pending: bool,
+) -> u64 {
+    if !has_pending {
+        return 0;
+    }
+    let base = (smoothing_ms as u64).min(MAX_SETTLE_WINDOW_MS);
+    if began_this_iteration {
+        base.max(MIN_IMMEDIATE_SETTLE_MS)
+    } else {
+        base
+    }
+}
 #[cfg(test)]
 pub const DEFAULT_GESTURE_TIMEOUT_MS: u64 = 250;
 
@@ -38,7 +72,11 @@ pub struct WorkerConfig {
 }
 
 impl WorkerConfig {
-    pub fn from_config(cfg: &Config, backend_override: Option<BackendSetting>, verbose: bool) -> Self {
+    pub fn from_config(
+        cfg: &Config,
+        backend_override: Option<BackendSetting>,
+        verbose: bool,
+    ) -> Self {
         Self {
             backend_setting: backend_override.unwrap_or(cfg.backend),
             trigger: cfg.trigger,
@@ -156,7 +194,7 @@ pub struct WorkerHandle {
     stop_flag: Arc<AtomicBool>,
     shared_config: Arc<RwLock<WorkerConfig>>,
     config_generation: Arc<AtomicU64>,
-    active_backend: PinchBackend,
+    active_backend: Arc<AtomicU8>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -170,10 +208,12 @@ impl WorkerHandle {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared_config = Arc::new(RwLock::new(config));
         let config_generation = Arc::new(AtomicU64::new(0));
+        let active_backend = Arc::new(AtomicU8::new(encode_backend(PinchBackend::Touch)));
         let thread_wake = Arc::clone(&wake_event);
         let thread_stop = Arc::clone(&stop_flag);
         let thread_cfg = Arc::clone(&shared_config);
         let thread_gen = Arc::clone(&config_generation);
+        let thread_backend = Arc::clone(&active_backend);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<PinchBackend, WinError>>(1);
 
         // Tanto `HSYNTHETICPOINTERDEVICE` como el waitable timer se crean, usan y destruyen
@@ -190,11 +230,13 @@ impl WorkerHandle {
                 match init_res {
                     Ok((injector, frame_timer)) => {
                         let resolved = injector.backend();
+                        thread_backend.store(encode_backend(resolved), Ordering::Release);
                         let _ = init_tx.send(Ok(resolved));
                         worker_loop(
                             config,
                             thread_cfg,
                             thread_gen,
+                            thread_backend,
                             injector,
                             thread_wake,
                             frame_timer,
@@ -209,7 +251,7 @@ impl WorkerHandle {
             .map_err(|_| WinError::from_code("thread::Builder::spawn(dualzoom-worker)", 8))?;
 
         match init_rx.recv() {
-            Ok(Ok(active_backend)) => Ok(Self {
+            Ok(Ok(_resolved_backend)) => Ok(Self {
                 wake_event,
                 stop_flag,
                 shared_config,
@@ -232,8 +274,8 @@ impl WorkerHandle {
         self.wake_event.raw()
     }
 
-    pub const fn active_backend(&self) -> PinchBackend {
-        self.active_backend
+    pub fn active_backend(&self) -> PinchBackend {
+        decode_backend(self.active_backend.load(Ordering::Acquire))
     }
 
     /// Aplica una nueva configuración en caliente al hilo *worker* sin reiniciar el proceso.
@@ -265,12 +307,13 @@ fn surface_geometry_for(backend: PinchBackend, anchor: Point2i) -> SurfaceGeomet
             let fallback_bounds = metrics
                 .map(|m| m.work_rect)
                 .unwrap_or_else(|| Rect2i::new(0, 0, 1920, 1080));
-            let bounds = dpi::target_client_rect_at(anchor).unwrap_or(fallback_bounds);
+            let bounds = dpi::target_client_rect_at(anchor, metrics).unwrap_or(fallback_bounds);
             SurfaceGeometry::for_touch(anchor, bounds, scale)
         }
-        PinchBackend::Touchpad => {
-            SurfaceGeometry::for_touchpad(TouchpadInjector::surface_center(), TouchpadInjector::surface_rect())
-        }
+        PinchBackend::Touchpad => SurfaceGeometry::for_touchpad(
+            TouchpadInjector::surface_center(),
+            TouchpadInjector::surface_rect(),
+        ),
     }
 }
 
@@ -284,13 +327,13 @@ fn apply_physics_action(
         PhysicsAction::Update(p1, p2) => injector.update(p1, p2),
         PhysicsAction::RepinchEnd(p1, p2) => {
             if verbose {
-                println!("[worker] Re-pinch: fase 1 (UP en límite)");
+                println!("[worker] Re-pinch: phase 1 (UP at limit)");
             }
             injector.end(p1, p2)
         }
         PhysicsAction::RepinchBegin(p1, p2) => {
             if verbose {
-                println!("[worker] Re-pinch: fase 2 (DOWN re-centrado)");
+                println!("[worker] Re-pinch: phase 2 (DOWN re-centered)");
             }
             injector.begin(p1, p2)
         }
@@ -305,22 +348,24 @@ fn finish_gesture_safely(
 ) {
     if let Some(phys) = physics {
         if !phys.is_waiting_repinch_begin() {
-            if phys.has_exceeded_touch_slop() {
+            // La guarda anti-tap `touch_slop_span` solo aplica a `PT_TOUCH`; en `PT_TOUCHPAD`
+            // los gestos no generan eventos táctiles DOM y deben cerrarse siempre con `UP`.
+            let safe_to_end =
+                injector.backend() != PinchBackend::Touch || phys.has_exceeded_touch_slop();
+            if safe_to_end {
                 let pair = phys.current_pair();
                 let _ = injector.end(pair.0, pair.1);
                 if verbose {
                     println!("[worker] Active -> Idle ({reason})");
                 }
             } else {
-                // El segmento actual no superó touch-slop: cancelar explícitamente con
-                // POINTER_FLAG_CANCELED evita que el navegador sintetice un tap/clic.
                 injector.cancel();
                 if verbose {
-                    println!("[worker] Active -> Idle ({reason}, cancel anti-tap)");
+                    println!("[worker] Active -> Idle ({reason}, anti-tap cancel)");
                 }
             }
         } else if verbose {
-            println!("[worker] Active -> Idle ({reason}, contactos ya liberados en re-pinch)");
+            println!("[worker] Active -> Idle ({reason}, contacts already released in re-pinch)");
         }
     } else {
         injector.cancel();
@@ -328,10 +373,12 @@ fn finish_gesture_safely(
     hook::set_gesture_active_hint(false);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     mut config: WorkerConfig,
     shared_config: Arc<RwLock<WorkerConfig>>,
     config_generation: Arc<AtomicU64>,
+    active_backend: Arc<AtomicU8>,
     mut injector: ActiveInjector,
     wake_event: Arc<OwnedHandle>,
     frame_timer: OwnedHandle,
@@ -382,12 +429,13 @@ fn worker_loop(
                 sm = GestureStateMachine::new(timeout_ms);
                 if backend_changed {
                     if let Ok(new_inj) = ActiveInjector::new_for_setting(config.backend_setting) {
+                        active_backend.store(encode_backend(new_inj.backend()), Ordering::Release);
                         injector = new_inj;
                     }
                 }
                 if config.verbose {
                     println!(
-                        "[worker] Configuración recargada (trigger={}, backend={}, sensitivity={:.2})",
+                        "[worker] Config reloaded (trigger={}, backend={}, sensitivity={:.2})",
                         config.trigger,
                         injector.backend(),
                         config.physics.sensitivity
@@ -398,8 +446,8 @@ fn worker_loop(
 
         let now = Instant::now();
         let now_ms = start_epoch.elapsed().as_millis() as u64;
-        let dt_ms = (now.saturating_duration_since(last_tick).as_secs_f32() * 1000.0)
-            .clamp(1.0, 50.0);
+        let dt_ms =
+            (now.saturating_duration_since(last_tick).as_secs_f32() * 1000.0).clamp(1.0, 50.0);
         last_tick = now;
 
         // 1. Drenar todos los eventos acumulados en el ring buffer lock-free.
@@ -410,25 +458,36 @@ fn worker_loop(
                 HookEvent::ReinjectDown(btn) => {
                     if let Err(err) = reinject_mouse_button_down(btn) {
                         if config.verbose {
-                            eprintln!("[worker] Error re-inyectando DOWN ({btn:?}): {err}");
+                            eprintln!("[worker] Failed to reinject DOWN ({btn:?}): {err}");
                         }
                     }
                 }
                 HookEvent::ReinjectClick(btn) => {
                     if let Err(err) = reinject_mouse_button_click(btn) {
                         if config.verbose {
-                            eprintln!("[worker] Error re-inyectando clic ({btn:?}): {err}");
+                            eprintln!("[worker] Failed to reinject click ({btn:?}): {err}");
                         }
                     }
                 }
                 HookEvent::TriggerReleased => {
-                    if sm.on_trigger_released() {
-                        finish_gesture_safely(
-                            &mut injector,
-                            physics.take(),
-                            config.verbose,
-                            "botón disparador liberado",
-                        );
+                    let has_pending = physics
+                        .as_ref()
+                        .is_some_and(PinchPhysics::has_pending_motion);
+                    let settle_ms = compute_settle_window_ms(
+                        config.physics.smoothing_ms,
+                        began_this_iteration,
+                        has_pending,
+                    );
+                    match sm.on_trigger_released_at(now_ms, settle_ms) {
+                        TriggerReleaseDecision::NoOp | TriggerReleaseDecision::StartSettling => {}
+                        TriggerReleaseDecision::EndNow => {
+                            finish_gesture_safely(
+                                &mut injector,
+                                physics.take(),
+                                config.verbose,
+                                "trigger button released",
+                            );
+                        }
                     }
                 }
                 HookEvent::Cancel => {
@@ -437,7 +496,7 @@ fn worker_loop(
                         physics = None;
                         hook::set_gesture_active_hint(false);
                         if config.verbose {
-                            println!("[worker] Active -> Idle (cancelado externamente)");
+                            println!("[worker] Active -> Idle (external cancel)");
                         }
                     }
                 }
@@ -452,7 +511,7 @@ fn worker_loop(
                         if send_mask_key {
                             if let Err(err) = send_alt_mask_key() {
                                 if config.verbose {
-                                    eprintln!("[worker] Error enviando mask key 0xE8: {err}");
+                                    eprintln!("[worker] Failed to send mask key 0xE8: {err}");
                                 }
                             }
                         }
@@ -480,7 +539,7 @@ fn worker_loop(
                             Err(err) => {
                                 let _ = sm.on_external_cancel();
                                 hook::set_gesture_active_hint(false);
-                                eprintln!("[worker] Error iniciando inyección: {err}");
+                                eprintln!("[worker] Failed to start injection: {err}");
                             }
                         }
                     }
@@ -500,10 +559,17 @@ fn worker_loop(
         // Si acabamos de emitir DOWN en este mismo instante, dejamos 1 tick (~8 ms) antes del
         // primer UPDATE para garantizar timestamps Win32 estrictamente crecientes.
         if sm.is_active() && !began_this_iteration {
+            let has_pending = physics
+                .as_ref()
+                .is_some_and(PinchPhysics::has_pending_motion);
+            let settle_ms =
+                compute_settle_window_ms(config.physics.smoothing_ms, false, has_pending);
             let tick = sm.on_tick(
                 now_ms,
                 hook::is_trigger_held(config.trigger),
                 hook::is_escape_down(),
+                settle_ms,
+                has_pending,
             );
             match tick {
                 TickDecision::Idle => {}
@@ -513,7 +579,7 @@ fn worker_loop(
                         if let Err(err) =
                             apply_physics_action(&mut injector, action, config.verbose)
                         {
-                            eprintln!("[worker] Error en inyección: {err}; cancelando gesto");
+                            eprintln!("[worker] Injection error: {err}; canceling gesture");
                             injector.cancel();
                             let _ = sm.on_external_cancel();
                             physics = None;
@@ -521,20 +587,37 @@ fn worker_loop(
                         }
                     }
                 }
+                TickDecision::ContinueSettling => {
+                    if let Some(phys) = physics.as_mut() {
+                        let action = phys.step_with_options(dt_ms, false);
+                        if let Err(err) =
+                            apply_physics_action(&mut injector, action, config.verbose)
+                        {
+                            eprintln!("[worker] Injection error while settling: {err}; canceling");
+                            injector.cancel();
+                            let _ = sm.on_external_cancel();
+                            physics = None;
+                            hook::set_gesture_active_hint(false);
+                        } else if !phys.has_pending_motion() {
+                            sm.finish_settling_now();
+                            finish_gesture_safely(
+                                &mut injector,
+                                physics.take(),
+                                config.verbose,
+                                "settled after trigger release",
+                            );
+                        }
+                    }
+                }
                 TickDecision::EndTimeout => {
-                    finish_gesture_safely(
-                        &mut injector,
-                        physics.take(),
-                        config.verbose,
-                        "timeout",
-                    );
+                    finish_gesture_safely(&mut injector, physics.take(), config.verbose, "timeout");
                 }
                 TickDecision::EndTriggerReleased => {
                     finish_gesture_safely(
                         &mut injector,
                         physics.take(),
                         config.verbose,
-                        "disparador liberado",
+                        "trigger released",
                     );
                 }
                 TickDecision::CancelEscape => {
@@ -542,7 +625,7 @@ fn worker_loop(
                     physics = None;
                     hook::set_gesture_active_hint(false);
                     if config.verbose {
-                        println!("[worker] Active -> Idle (abortado por Esc)");
+                        println!("[worker] Active -> Idle (aborted by Esc)");
                     }
                 }
             }

@@ -13,16 +13,16 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW,
-    HICON, HMENU, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SM_CXSMICON, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN,
+    AllowSetForegroundWindow, AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, FindWindowW,
+    GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HMENU,
+    LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMSUSPEND,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
+    SW_SHOWNORMAL, SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, UnregisterClassW, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_CONTEXTMENU, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT,
-    WTS_SESSION_LOCK,
+    WM_MBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
 };
 
 use super::WinError;
@@ -40,6 +40,8 @@ use crate::core::i18n::{Lang, Strings};
 
 const TRAY_ICON_UID: u32 = 1;
 const WM_TRAY_ICON: u32 = WM_APP + 1;
+/// Mensaje enviado desde una segunda instancia para abrir o enfocar Configuración.
+pub const WM_APP_SHOW_SETTINGS: u32 = WM_APP + 3;
 
 const IDM_STATUS: usize = 1001;
 const IDM_SETTINGS: usize = 1002;
@@ -84,6 +86,25 @@ const WINDOW_TITLE_UTF16: &[u16] = &[
     b'm' as u16,
     0,
 ];
+
+/// Notifica a la instancia ya activa de DualZoom que abra o enfoque la ventana de Configuración.
+pub fn notify_existing_instance_show_settings() -> bool {
+    // SAFETY: `WINDOW_CLASS_UTF16` es estática terminada en nulo.
+    let hwnd = unsafe { FindWindowW(WINDOW_CLASS_UTF16.as_ptr(), ptr::null()) };
+    if hwnd.is_null() {
+        return false;
+    }
+
+    let mut pid: u32 = 0;
+    // SAFETY: `hwnd` es válido y `pid` apunta a un `u32` en stack.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            AllowSetForegroundWindow(pid);
+        }
+        PostMessageW(hwnd, WM_APP_SHOW_SETTINGS, 0, 0) != 0
+    }
+}
 
 fn to_wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -149,13 +170,14 @@ fn select_ico_frame(ico: &[u8], target_px: i32) -> Option<&[u8]> {
 
     for i in 0..count {
         let base = 6 + i * 16;
-        let w = if ico[base] == 0 { 256 } else { ico[base] as i32 };
-        let size = u32::from_le_bytes([
-            ico[base + 8],
-            ico[base + 9],
-            ico[base + 10],
-            ico[base + 11],
-        ]) as usize;
+        let w = if ico[base] == 0 {
+            256
+        } else {
+            ico[base] as i32
+        };
+        let size =
+            u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
+                as usize;
         let offset = u32::from_le_bytes([
             ico[base + 12],
             ico[base + 13],
@@ -217,7 +239,8 @@ fn is_taskbar_light_theme() -> bool {
     let mut hkey: HKEY = ptr::null_mut();
 
     // SAFETY: Consulta de solo lectura sobre la rama `HKCU` del usuario actual.
-    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
     if status != ERROR_SUCCESS || hkey.is_null() {
         return false;
     }
@@ -344,15 +367,16 @@ impl AppState {
         self.refresh_tray_icon();
         if self.verbose {
             println!(
-                "[tray] Estado: {}",
-                if now_paused { "PAUSADO" } else { "ACTIVO" }
+                "[tray] Status: {}",
+                if now_paused { "PAUSED" } else { "ACTIVE" }
             );
         }
     }
 
-    fn on_reload_config(&mut self) {
+    /// Recarga `config.ini` en caliente. Devuelve `true` si hubo conflicto al registrar `pause_hotkey`.
+    fn on_reload_config(&mut self) -> bool {
         let Ok(loaded) = paths::load_or_create_config() else {
-            return;
+            return false;
         };
 
         self.config = loaded.config;
@@ -367,14 +391,27 @@ impl AppState {
 
         // Re-registrar pause_hotkey limpiando el anterior primero.
         self.pause_hotkey = None;
+        let mut hotkey_conflict = false;
         if let Ok(Some(hk)) = ParsedHotkey::parse(&self.config.pause_hotkey) {
-            self.pause_hotkey = PauseHotkey::register(self.hwnd, hk).ok();
+            match PauseHotkey::register(self.hwnd, hk) {
+                Ok(registered) => self.pause_hotkey = Some(registered),
+                Err(err) => {
+                    hotkey_conflict = true;
+                    if self.verbose {
+                        eprintln!(
+                            "[tray] Failed to register pause_hotkey '{}': {err}",
+                            self.config.pause_hotkey
+                        );
+                    }
+                }
+            }
         }
 
         // Sincronizar entrada de autoinicio en Registro con config.ini.
         let _ = autostart::set_enabled(self.config.autostart);
 
         self.refresh_tray_icon();
+        hotkey_conflict
     }
 
     fn on_open_settings(&self) {
@@ -437,12 +474,17 @@ impl AppState {
         append_menu_separator(menu.0);
 
         append_menu_item(menu.0, MF_STRING, IDM_SETTINGS, s.menu_settings);
+        // SAFETY: Resalta "Configuración..." en negrita como acción predeterminada (doble clic).
+        unsafe {
+            SetMenuDefaultItem(menu.0, IDM_SETTINGS as u32, 0);
+        }
         let pause_base = if paused { s.menu_resume } else { s.menu_pause };
-        let pause_label = if self.config.pause_hotkey.trim().is_empty() {
-            pause_base.to_string()
-        } else {
-            format!("{pause_base}\t{}", self.config.pause_hotkey.trim())
-        };
+        let pause_label =
+            if self.pause_hotkey.is_some() && !self.config.pause_hotkey.trim().is_empty() {
+                format!("{pause_base}\t{}", self.config.pause_hotkey.trim())
+            } else {
+                pause_base.to_string()
+            };
         append_menu_item(menu.0, MF_STRING, IDM_TOGGLE_PAUSE, &pause_label);
         append_menu_separator(menu.0);
         append_menu_item(menu.0, MF_STRING, IDM_RELOAD_CONFIG, s.menu_reload_config);
@@ -568,16 +610,29 @@ impl TrayHost {
         }
 
         let pause_hotkey = match ParsedHotkey::parse(&config.pause_hotkey) {
-            Ok(Some(hk)) => PauseHotkey::register(hwnd, hk).ok(),
+            Ok(Some(hk)) => match PauseHotkey::register(hwnd, hk) {
+                Ok(reg) => Some(reg),
+                Err(err) => {
+                    if verbose {
+                        eprintln!(
+                            "[tray] Failed to register pause_hotkey '{}': {err}",
+                            config.pause_hotkey
+                        );
+                    }
+                    None
+                }
+            },
             _ => None,
         };
 
+        window_watch::init_self_integrity();
         window_watch::set_excluded_apps(config.excluded_apps.clone());
 
         let worker_cfg = WorkerConfig::from_config(&config, backend_override, verbose);
         let worker = match WorkerHandle::spawn(worker_cfg) {
             Ok(w) => w,
             Err(err) => {
+                drop(pause_hotkey);
                 cleanup_window_on_init_err(hwnd, hinstance, wts_registered);
                 return Err(err);
             }
@@ -719,13 +774,17 @@ unsafe extern "system" fn tray_wnd_proc(
 
         match msg {
             WM_APP_SETTINGS_SAVED => {
-                state.on_reload_config();
+                let conflict = state.on_reload_config();
+                return if conflict { 1 } else { 0 };
+            }
+            WM_APP_SHOW_SETTINGS => {
+                state.on_open_settings();
                 return 0;
             }
             WM_TRAY_ICON => {
                 let mouse_msg = (l_param as u32) & 0xFFFF;
                 match mouse_msg {
-                    WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU => {
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
                         state.show_context_menu();
                     }
                     WM_LBUTTONDBLCLK => {
@@ -739,11 +798,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 return 0;
             }
             WM_COMMAND => {
-                let cmd_id = (w_param & 0xFFFF) as usize;
+                let cmd_id = w_param & 0xFFFF;
                 match cmd_id {
                     IDM_SETTINGS => state.on_open_settings(),
                     IDM_TOGGLE_PAUSE => state.on_toggle_pause(),
-                    IDM_RELOAD_CONFIG => state.on_reload_config(),
+                    IDM_RELOAD_CONFIG => {
+                        let _ = state.on_reload_config();
+                    }
                     IDM_OPEN_CONFIG => state.on_open_config(),
                     IDM_TOGGLE_AUTOSTART => state.on_toggle_autostart(),
                     IDM_EXIT => {
@@ -829,10 +890,12 @@ mod tests {
 
     #[test]
     fn tray_host_full_raii_lifecycle() {
-        let mut cfg = Config::default();
         // Usa atajo inocuo para evitar colisión durante pruebas.
-        cfg.pause_hotkey = "Ctrl+Alt+Shift+F24".to_string();
-        cfg.autostart = false;
+        let cfg = Config {
+            pause_hotkey: "Ctrl+Alt+Shift+F24".to_string(),
+            autostart: false,
+            ..Config::default()
+        };
         let host = TrayHost::start(cfg, None, false).expect("TrayHost debe iniciar limpiamente");
         assert!(matches!(host.active_lang(), Lang::Es | Lang::En));
         drop(host);

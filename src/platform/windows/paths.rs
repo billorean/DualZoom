@@ -12,7 +12,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::core::{GUID, PWSTR};
 
 use super::WinError;
+use super::autostart;
+use super::locale;
 use crate::core::config::{Config, ConfigWarning};
+use crate::core::i18n::Lang;
 
 const APP_DIR_NAME: &str = "DualZoom";
 const CONFIG_FILE_NAME: &str = "config.ini";
@@ -67,8 +70,11 @@ fn known_folder_path(folder_id: &GUID, ctx: &'static str) -> Result<PathBuf, Win
 
 /// Devuelve `%APPDATA%\DualZoom` mediante `SHGetKnownFolderPath(FOLDERID_RoamingAppData)`.
 pub fn config_dir() -> Result<PathBuf, WinError> {
-    Ok(known_folder_path(&FOLDERID_RoamingAppData, "SHGetKnownFolderPath(RoamingAppData)")?
-        .join(APP_DIR_NAME))
+    Ok(known_folder_path(
+        &FOLDERID_RoamingAppData,
+        "SHGetKnownFolderPath(RoamingAppData)",
+    )?
+    .join(APP_DIR_NAME))
 }
 
 /// Devuelve `%APPDATA%\DualZoom\config.ini`.
@@ -78,30 +84,36 @@ pub fn config_file_path() -> Result<PathBuf, WinError> {
 
 /// Devuelve el directorio de instalación por usuario (`%LocalAppData%\Programs\DualZoom`).
 pub fn local_install_dir() -> Result<PathBuf, WinError> {
-    Ok(known_folder_path(&FOLDERID_LocalAppData, "SHGetKnownFolderPath(LocalAppData)")?
-        .join("Programs")
-        .join(APP_DIR_NAME))
+    Ok(
+        known_folder_path(&FOLDERID_LocalAppData, "SHGetKnownFolderPath(LocalAppData)")?
+            .join("Programs")
+            .join(APP_DIR_NAME),
+    )
 }
 
 /// Carga `%APPDATA%\DualZoom\config.ini`. Si no existe, crea el directorio y escribe el archivo
-/// comentado con los valores por defecto.
+/// comentado con los valores por defecto (sincronizando `autostart` con el estado real del Registro).
 pub fn load_or_create_config() -> Result<LoadedConfig, String> {
-    let path = config_file_path().map_err(|e| format!("No se pudo resolver %APPDATA%: {e}"))?;
+    let path = config_file_path().map_err(|e| format!("Failed to resolve %APPDATA%: {e}"))?;
 
     if !path.exists() {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
                 format!(
-                    "No se pudo crear el directorio de configuración '{}': {e}",
+                    "Failed to create configuration directory '{}': {e}",
                     parent.display()
                 )
             })?;
         }
-        let default_cfg = Config::default();
-        let ini_text = default_cfg.to_ini_string();
+        let default_cfg = Config {
+            autostart: autostart::is_enabled(),
+            ..Config::default()
+        };
+        let lang = Lang::resolve(default_cfg.language, locale::detect_system_lang());
+        let ini_text = default_cfg.to_ini_string_for_lang(lang);
         fs::write(&path, ini_text).map_err(|e| {
             format!(
-                "No se pudo escribir la configuración inicial en '{}': {e}",
+                "Failed to write initial configuration to '{}': {e}",
                 path.display()
             )
         })?;
@@ -114,7 +126,7 @@ pub fn load_or_create_config() -> Result<LoadedConfig, String> {
     }
 
     let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("No se pudo leer '{}': {e}", path.display()))?;
+        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
     let (config, warnings) = Config::parse_ini(&raw);
 
     Ok(LoadedConfig {
@@ -127,25 +139,26 @@ pub fn load_or_create_config() -> Result<LoadedConfig, String> {
 
 /// Guarda `config` en `%APPDATA%\DualZoom\config.ini`, creando el directorio si no existe.
 pub fn save_config(config: &Config) -> Result<(), String> {
-    let path = config_file_path().map_err(|e| format!("No se pudo resolver %APPDATA%: {e}"))?;
+    let path = config_file_path().map_err(|e| format!("Failed to resolve %APPDATA%: {e}"))?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "No se pudo crear el directorio '{}': {e}",
-                parent.display()
-            )
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create directory '{}': {e}", parent.display()))?;
     }
-    fs::write(&path, config.to_ini_string())
-        .map_err(|e| format!("No se pudo guardar '{}': {e}", path.display()))
+    let lang = Lang::resolve(config.language, locale::detect_system_lang());
+    fs::write(&path, config.to_ini_string_for_lang(lang))
+        .map_err(|e| format!("Failed to save '{}': {e}", path.display()))
 }
 
 /// Actualiza la línea `autostart = true|false` en `config.ini` preservando comentarios y formato.
 pub fn update_autostart_setting(enabled: bool) -> Result<(), String> {
-    let path = config_file_path().map_err(|e| format!("No se pudo resolver %APPDATA%: {e}"))?;
+    let path = config_file_path().map_err(|e| format!("Failed to resolve %APPDATA%: {e}"))?;
     let content = match fs::read_to_string(&path) {
         Ok(c) => c,
-        Err(_) => Config::default().to_ini_string(),
+        Err(_) => {
+            let cfg = Config::default();
+            let lang = Lang::resolve(cfg.language, locale::detect_system_lang());
+            cfg.to_ini_string_for_lang(lang)
+        }
     };
 
     let target_line = format!("autostart = {enabled}");
@@ -174,7 +187,7 @@ pub fn update_autostart_setting(enabled: bool) -> Result<(), String> {
         out.push('\n');
     }
 
-    fs::write(&path, out).map_err(|e| format!("No se pudo guardar '{}': {e}", path.display()))
+    fs::write(&path, out).map_err(|e| format!("Failed to save '{}': {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -186,7 +199,8 @@ mod tests {
         let cfg = config_file_path().expect("debe resolver %APPDATA%\\DualZoom\\config.ini");
         assert!(cfg.ends_with(PathBuf::from("DualZoom").join("config.ini")));
 
-        let install = local_install_dir().expect("debe resolver %LocalAppData%\\Programs\\DualZoom");
+        let install =
+            local_install_dir().expect("debe resolver %LocalAppData%\\Programs\\DualZoom");
         assert!(install.ends_with(PathBuf::from("Programs").join("DualZoom")));
     }
 }

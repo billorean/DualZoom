@@ -17,7 +17,7 @@ DualZoom es una utilidad de escritorio open source para Windows que replica el z
   * En **Windows 11 24H2+**, usa `CreateSyntheticPointerDevice2` (`PT_TOUCHPAD` con `SDCO_TOUCHPAD_GESTURE_ONLY`), emulando un Precision Touchpad nativo.
   * En **Windows 10 (1809+) y Windows 11 < 24H2**, usa automáticamente `CreateSyntheticPointerDevice` (`PT_TOUCH`) como respaldo.
 * **Exclusión de aplicaciones (`excluded_apps`):** Desactiva la captura automáticamente cuando el cursor está sobre los ejecutables indicados (por defecto `acad.exe, blender.exe, sketchup.exe`).
-* **Bandeja del sistema y configuración nativa:** Funciona de forma discreta en la bandeja con íconos adaptados a tema claro/oscuro, escalado DPI y estado activo/pausado, ventana de configuración nativa Win32, recarga en caliente de `config.ini`, autoinicio por usuario (`HKCU\...\Run`) e interfaz en español e inglés con autodetección del idioma de Windows.
+* **Bandeja del sistema y configuración nativa:** Funciona de forma discreta en la bandeja con íconos adaptados a tema claro/oscuro, escalado DPI y estado activo/pausado, menú con clic derecho, doble clic para abrir la ventana nativa de configuración, clic medio para pausar/reanudar, recarga en caliente de `config.ini`, autoinicio por usuario (`HKCU\...\Run`) e interfaz en español e inglés con autodetección del idioma de Windows.
 * **Modo diagnóstico (`--diagnose`):** Reporta versión real de Windows, nivel de integridad/UIPI, DPI del monitor, disponibilidad de motores y configuración efectiva.
 
 ---
@@ -29,6 +29,8 @@ DualZoom se instala **por usuario** en `%LocalAppData%\Programs\DualZoom`, sin r
 1. Descarga `DualZoom-<versión>-x64-setup.exe` (o `arm64-setup.exe`) desde [GitHub Releases](https://github.com/billorean/DualZoom/releases).
 2. Ejecuta el instalador. Tu configuración se guarda en `%APPDATA%\DualZoom\config.ini`.
 3. Al desinstalar se eliminan el ejecutable, el acceso directo y la entrada de autoinicio en el Registro.
+
+También se publican paquetes portables (`DualZoom-<versión>-x64-portable.zip` y `arm64-portable.zip`) junto con `SHA256SUMS.txt`.
 
 ---
 
@@ -81,12 +83,16 @@ DualZoom funciona íntegramente en modo usuario sobre APIs documentadas de Win32
    * En Windows 10 y Windows 11 anteriores a 24H2, DualZoom recurre automáticamente a `PT_TOUCH` (pantalla táctil sintética). Como los navegadores entregan `PT_TOUCH` como eventos táctiles DOM (`touchstart` / `touchend`), los sitios web con gestos táctiles propios pueden interceptarlos: por ejemplo, en YouTube el zoom sobre el reproductor `<video>` puede quedar bloqueado o disparar saltos de ±10 s con gestos rápidos, y en YouTube Music PWA puede interpretarse como un toque de pausa sobre la miniatura.
 2. **Ventanas elevadas (UIPI):**
    * Al instalarse por usuario sin certificado comercial de firma digital (`uiAccess="true"`), el aislamiento de privilegios de Windows (UIPI) impide capturar o inyectar gestos sobre ventanas ejecutadas como Administrador (como el Administrador de tareas, terminales elevadas o software CAD abierto como Administrador).
+   * DualZoom detecta y omite automáticamente las ventanas elevadas o protegidas en el *hook* del ratón para que los clics, el *right-drag* y la rueda funcionen con normalidad sin bloquearse.
    * El comando `dualzoom --diagnose` informa directamente si la ventana activa o bajo el cursor está bloqueada por UIPI.
    * Si necesitas específicamente usar zoom sobre ventanas elevadas, puedes crear manualmente una tarea en el **Programador de tareas** de Windows (*Ejecutar con los privilegios más altos*) apuntando a `%LocalAppData%\Programs\DualZoom\dualzoom.exe --minimized`. DualZoom nunca solicita elevación por sí mismo.
-3. **Falsos positivos de antivirus y SmartScreen:**
+3. **Disparadores de botón del ratón y *push-to-talk*:**
+   * Al usar `trigger = xbutton1`, `xbutton2` o `rmb`, DualZoom retiene el evento de pulsación (`DOWN`) hasta que sueltas el botón o giras la rueda para evitar navegación atrás/adelante o menús contextuales no deseados. Esto impide mantener pulsado el botón para funciones *push-to-talk* en Discord, VoIP o juegos.
+   * Añade esos programas a `excluded_apps` o utiliza un disparador por teclado (`alt` o `ctrl_shift`).
+4. **Falsos positivos de antivirus y SmartScreen:**
    * Un binario sin firma digital que registra un *hook* de ratón (`WH_MOUSE_LL`) e inyecta punteros sintéticos puede activar avisos heurísticos en SmartScreen o antivirus de terceros.
-   * Para reducir falsos positivos, DualZoom **no** instala *hooks* de teclado (`WH_KEYBOARD_LL`), **no** usa empaquetadores como UPX y **no** descarga ni reemplaza ejecutables automáticamente. Los instaladores oficiales se compilan en GitHub Actions con hashes `SHA256SUMS.txt` públicos.
-4. **Aplicaciones Win32 clásicas sin soporte de gestos:**
+   * Para reducir falsos positivos, DualZoom **no** instala *hooks* de teclado (`WH_KEYBOARD_LL`), **no** usa empaquetadores como UPX y **no** descarga ni reemplaza ejecutables automáticamente. Los instaladores oficiales y paquetes portables se compilan en GitHub Actions con hashes `SHA256SUMS.txt` públicos.
+5. **Aplicaciones Win32 clásicas sin soporte de gestos:**
    * Programas que ignoran gestos táctiles/touchpad de Windows (como SumatraPDF o utilidades Win32 antiguas) solo responden a `Ctrl + WM_MOUSEWHEEL`. El modo de respaldo por aplicación (`fallback_apps`) está planificado para v1.x.
 
 ---

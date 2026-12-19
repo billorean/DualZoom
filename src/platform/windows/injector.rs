@@ -8,8 +8,9 @@ use windows_sys::Win32::UI::Controls::{
     POINTER_FEEDBACK_MODE, POINTER_FEEDBACK_NONE, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    SendInput,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAG_CANCELED, POINTER_FLAG_CONFIDENCE, POINTER_FLAG_DOWN,
@@ -288,7 +289,13 @@ impl PinchInjector for TouchpadInjector {
         if !self.active {
             return Ok(());
         }
-        let res = self.inject_pair(p1, p2, POINTER_FLAG_UP);
+        // Verificado en Windows 11 26H2 (Build 26300): `PT_TOUCHPAD` acepta
+        // `POINTER_FLAG_UP | POINTER_FLAG_CONFIDENCE` para evitar descartes por palm rejection;
+        // si una compilación anterior lo rechaza, cae inmediatamente a `POINTER_FLAG_UP`.
+        let res = match self.inject_pair(p1, p2, POINTER_FLAG_UP | POINTER_FLAG_CONFIDENCE) {
+            Ok(()) => Ok(()),
+            Err(_) => self.inject_pair(p1, p2, POINTER_FLAG_UP),
+        };
         self.active = false;
         res
     }
@@ -507,7 +514,11 @@ const fn build_mouse_button_input(dw_flags: u32, mouse_data: u32) -> INPUT {
     }
 }
 
-fn empty_pointer_info(pointer_type: POINTER_INPUT_TYPE, pointer_id: u32, flags: POINTER_FLAGS) -> POINTER_INFO {
+fn empty_pointer_info(
+    pointer_type: POINTER_INPUT_TYPE,
+    pointer_id: u32,
+    flags: POINTER_FLAGS,
+) -> POINTER_INFO {
     POINTER_INFO {
         pointerType: pointer_type,
         pointerId: pointer_id,
@@ -643,12 +654,16 @@ mod tests {
         // + device_width(4) + device_height(4) + options(4) + pad(4) = 40 bytes.
         #[cfg(target_pointer_width = "64")]
         assert_eq!(size_of::<SyntheticDeviceCreationParams>(), 40);
-        assert_eq!(align_of::<SyntheticDeviceCreationParams>(), align_of::<HMONITOR>());
+        assert_eq!(
+            align_of::<SyntheticDeviceCreationParams>(),
+            align_of::<HMONITOR>()
+        );
     }
 
     #[test]
     fn touch_injector_raii_lifecycle() {
-        let injector = TouchInjector::new().expect("CreateSyntheticPointerDevice(PT_TOUCH) debe inicializar");
+        let injector =
+            TouchInjector::new().expect("CreateSyntheticPointerDevice(PT_TOUCH) debe inicializar");
         assert!(!injector.is_active());
         assert_eq!(injector.backend(), PinchBackend::Touch);
         drop(injector);

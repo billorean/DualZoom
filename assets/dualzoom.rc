@@ -1,5 +1,17 @@
 #pragma code_page(65001)
 
+#ifdef DZ_HAS_VERSION_H
+#include "version.h"
+#endif
+
+#ifndef DZ_VER_NUM
+#define DZ_VER_NUM 1,0,0,0
+#endif
+
+#ifndef DZ_VER_STR
+#define DZ_VER_STR "1.0.0"
+#endif
+
 1 ICON "icons/app.ico"
 2 ICON "icons/tray_light.ico"
 3 ICON "icons/tray_dark.ico"
@@ -9,8 +21,8 @@
 1 24 "dualzoom.manifest"
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION DZ_VER_NUM
+PRODUCTVERSION DZ_VER_NUM
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -23,12 +35,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "billorean"
             VALUE "FileDescription", "DualZoom - Trackpad pinch-to-zoom for your mouse"
-            VALUE "FileVersion", "1.0.0-rc.1"
+            VALUE "FileVersion", DZ_VER_STR
             VALUE "InternalName", "dualzoom"
             VALUE "LegalCopyright", "Copyright (C) 2026 billorean (GPL-3.0-or-later)"
             VALUE "OriginalFilename", "dualzoom.exe"
             VALUE "ProductName", "DualZoom"
-            VALUE "ProductVersion", "1.0.0-rc.1"
+            VALUE "ProductVersion", DZ_VER_STR
         END
     END
     BLOCK "VarFileInfo"

@@ -66,7 +66,9 @@ impl AppFilter {
         if base.is_empty() {
             return false;
         }
-        self.entries.iter().any(|entry| eq_utf16_ascii_ci(base, entry))
+        self.entries
+            .iter()
+            .any(|entry| eq_utf16_ascii_ci(base, entry))
     }
 }
 

@@ -20,6 +20,7 @@ const RT_MANIFEST: u32 = 24;
 const LANG_EN_US: u32 = 0x0409;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     println!("cargo:rerun-if-changed=assets/dualzoom.rc");
     println!("cargo:rerun-if-changed=assets/dualzoom.manifest");
     println!("cargo:rerun-if-changed=assets/icons/app.ico");
@@ -38,13 +39,21 @@ fn main() {
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
+    // Generar `version.h` para mantener `assets/dualzoom.rc` sincronizado con `Cargo.toml`.
+    let version_header = write_version_header(&out_dir);
+
     // Ruta 1: compilador de recursos nativo del SDK si existe en el sistema (MSVC / CI / MSYS2).
     if rc_path.exists() {
         if target_env == "msvc" {
             if let Some(rc_bin) = find_msvc_rc(&target_arch) {
                 let res_out = out_dir.join("dualzoom.res");
-                if Command::new(&rc_bin)
-                    .args(["/nologo", "/fo"])
+                let mut cmd = Command::new(&rc_bin);
+                cmd.arg("/nologo");
+                if version_header {
+                    cmd.arg("/dDZ_HAS_VERSION_H").arg("/i").arg(&out_dir);
+                }
+                if cmd
+                    .arg("/fo")
                     .arg(&res_out)
                     .arg(&rc_path)
                     .status()
@@ -63,8 +72,13 @@ fn main() {
                 } else {
                     "pe-x86-64"
                 };
-                if Command::new(&windres_bin)
-                    .args(["-O", "coff", "-F", target_flag, "-i"])
+                let mut cmd = Command::new(&windres_bin);
+                cmd.args(["-O", "coff", "-F", target_flag]);
+                if version_header {
+                    cmd.arg("-DDZ_HAS_VERSION_H").arg("-I").arg(&out_dir);
+                }
+                if cmd
+                    .arg("-i")
                     .arg(&rc_path)
                     .arg("-o")
                     .arg(&obj_out)
@@ -232,12 +246,9 @@ fn parse_ico_for_pe(ico: &[u8]) -> Result<(Vec<ResourceLeaf>, Vec<u8>), String> 
 
     for i in 0..count {
         let base = 6 + i * 16;
-        let size = u32::from_le_bytes([
-            ico[base + 8],
-            ico[base + 9],
-            ico[base + 10],
-            ico[base + 11],
-        ]) as usize;
+        let size =
+            u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
+                as usize;
         let offset = u32::from_le_bytes([
             ico[base + 12],
             ico[base + 13],
@@ -265,13 +276,25 @@ fn parse_ico_for_pe(ico: &[u8]) -> Result<(Vec<ResourceLeaf>, Vec<u8>), String> 
     Ok((frames, group_dir))
 }
 
-fn build_vs_versioninfo() -> Vec<u8> {
+fn parse_pkg_version() -> (String, u16, u16, u16) {
     let ver_str = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0".to_string());
     let core_ver = ver_str.split('-').next().unwrap_or("1.0.0");
     let mut parts = core_ver.split('.').filter_map(|p| p.parse::<u16>().ok());
     let major = parts.next().unwrap_or(1);
     let minor = parts.next().unwrap_or(0);
     let patch = parts.next().unwrap_or(0);
+    (ver_str, major, minor, patch)
+}
+
+fn write_version_header(out_dir: &Path) -> bool {
+    let (ver_str, major, minor, patch) = parse_pkg_version();
+    let header =
+        format!("#define DZ_VER_NUM {major},{minor},{patch},0\n#define DZ_VER_STR \"{ver_str}\"\n");
+    fs::write(out_dir.join("version.h"), header).is_ok()
+}
+
+fn build_vs_versioninfo() -> Vec<u8> {
+    let (ver_str, major, minor, patch) = parse_pkg_version();
 
     let ver_ms: u32 = ((major as u32) << 16) | (minor as u32);
     let ver_ls: u32 = (patch as u32) << 16;
@@ -475,9 +498,9 @@ fn wrap_rsrc_in_coff_object(
     target_arch: &str,
 ) -> Result<Vec<u8>, String> {
     let (machine, reloc_type): (u16, u16) = match target_arch {
-        "x86_64" => (0x8664, 0x0003),  // IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB
+        "x86_64" => (0x8664, 0x0003), // IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB
         "aarch64" => (0xAA64, 0x0002), // IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR32NB
-        "x86" => (0x014C, 0x0007),     // IMAGE_FILE_MACHINE_I386, IMAGE_REL_I386_DIR32NB
+        "x86" => (0x014C, 0x0007),    // IMAGE_FILE_MACHINE_I386, IMAGE_REL_I386_DIR32NB
         other => return Err(format!("arquitectura COFF no soportada: {other}")),
     };
 
@@ -538,7 +561,7 @@ const fn align4(n: usize) -> usize {
 }
 
 fn pad4(buf: &mut Vec<u8>) {
-    while !buf.len().is_multiple_of(4) {
+    while buf.len() % 4 != 0 {
         buf.push(0);
     }
 }

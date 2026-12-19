@@ -5,19 +5,21 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, COLOR_BTNFACE, CreateFontW, DeleteObject, FW_NORMAL, HBRUSH, HFONT,
+    InvalidateRect,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
+use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL, GWLP_USERDATA, GetDlgItem, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, HMENU, ICON_BIG, ICON_SMALL, IDCANCEL, IDOK, IsWindow,
-    MB_ICONWARNING, MB_OK, MessageBoxW, PostMessageW, RegisterClassExW, SW_RESTORE, SW_SHOW,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_NCDESTROY, WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IDOK, IsWindow, LoadCursorW,
+    MB_ICONWARNING, MB_OK, MessageBoxW, MoveWindow, RegisterClassExW, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WM_APP, WM_CLOSE, WM_COMMAND, WM_DPICHANGED,
+    WM_NCDESTROY, WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::autostart;
@@ -27,6 +29,7 @@ use super::tray::OwnedIcon;
 use crate::core::config::{BackendSetting, Config, LanguageSetting, ParsedHotkey, TriggerKind};
 use crate::core::filter::AppFilter;
 use crate::core::i18n::{Lang, Strings};
+use crate::platform::Rect2i;
 
 /// Mensaje enviado al `TrayHost` cuando el usuario guarda cambios desde la ventana de ajustes.
 pub const WM_APP_SETTINGS_SAVED: u32 = WM_APP + 2;
@@ -69,6 +72,9 @@ const IDC_AUTOSTART: i32 = 210;
 const IDC_BTN_RESET: i32 = 211;
 
 const SS_CENTERIMAGE: u32 = 0x0200;
+const LOGICAL_CLIENT_W: i32 = 460;
+const LOGICAL_CLIENT_H: i32 = 396;
+const SETTINGS_WND_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -85,17 +91,43 @@ impl Drop for OwnedFont {
         if !self.0.is_null() {
             // SAFETY: `self.0` fue creado con `CreateFontW` y solo se libera una vez.
             unsafe {
-                DeleteObject(self.0 as *mut c_void);
+                DeleteObject(self.0);
             }
             self.0 = ptr::null_mut();
         }
     }
 }
 
+fn create_ui_font(dpi_x: u32) -> OwnedFont {
+    let font_height = -((9.0 * dpi_x as f32 / 72.0).round() as i32);
+    let font_face = to_wide_nul("Segoe UI");
+    // SAFETY: Crea fuente ClearType escalada al DPI del monitor actual.
+    let hfont = unsafe {
+        CreateFontW(
+            font_height,
+            0,
+            0,
+            0,
+            FW_NORMAL as i32,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET
+            0, // OUT_DEFAULT_PRECIS
+            0, // CLIP_DEFAULT_PRECIS
+            CLEARTYPE_QUALITY as u32,
+            0, // DEFAULT_PITCH | FF_DONTCARE
+            font_face.as_ptr(),
+        )
+    };
+    OwnedFont(hfont)
+}
+
 struct SettingsWndState {
     owner_hwnd: HWND,
     base_config: Config,
     lang: Lang,
+    controls: Vec<(HWND, Rect2i)>,
     _font: OwnedFont,
     _icon_small: Option<OwnedIcon>,
     _icon_big: Option<OwnedIcon>,
@@ -139,6 +171,8 @@ pub fn open_or_focus(owner_hwnd: HWND, current: &Config, lang: Lang) {
     let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
 
     if !CLASS_REGISTERED.load(Ordering::Acquire) {
+        // SAFETY: `IDC_ARROW` es un recurso de cursor estándar del sistema.
+        let cursor = unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) };
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: 0,
@@ -147,7 +181,7 @@ pub fn open_or_focus(owner_hwnd: HWND, current: &Config, lang: Lang) {
             cbWndExtra: 0,
             hInstance: hinstance,
             hIcon: ptr::null_mut(),
-            hCursor: ptr::null_mut(),
+            hCursor: cursor,
             hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
             lpszMenuName: ptr::null(),
             lpszClassName: SETTINGS_CLASS_UTF16.as_ptr(),
@@ -165,19 +199,17 @@ pub fn open_or_focus(owner_hwnd: HWND, current: &Config, lang: Lang) {
     let scale = dpi_x as f32 / 96.0;
     let s = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
 
-    let client_w = s(460);
-    let client_h = s(396);
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-
+    let client_w = s(LOGICAL_CLIENT_W);
+    let client_h = s(LOGICAL_CLIENT_H);
     let mut wr = RECT {
         left: 0,
         top: 0,
         right: client_w,
         bottom: client_h,
     };
-    // SAFETY: Ajusta el rectángulo para incluir barra de título y bordes estándar.
+    // SAFETY: Ajusta el rectángulo para incluir barra de título y bordes escalados al DPI real.
     unsafe {
-        AdjustWindowRectEx(&mut wr, style, 0, 0);
+        AdjustWindowRectExForDpi(&mut wr, SETTINGS_WND_STYLE, 0, 0, dpi_x);
     }
     let win_w = wr.right - wr.left;
     let win_h = wr.bottom - wr.top;
@@ -199,7 +231,7 @@ pub fn open_or_focus(owner_hwnd: HWND, current: &Config, lang: Lang) {
             0,
             SETTINGS_CLASS_UTF16.as_ptr(),
             title_w.as_ptr(),
-            style,
+            SETTINGS_WND_STYLE,
             pos_x,
             pos_y,
             win_w,
@@ -214,27 +246,7 @@ pub fn open_or_focus(owner_hwnd: HWND, current: &Config, lang: Lang) {
         return;
     }
 
-    let font_height = -((9.0 * dpi_x as f32 / 72.0).round() as i32);
-    let font_face = to_wide_nul("Segoe UI");
-    // SAFETY: Crea fuente ClearType escalada al DPI del monitor actual.
-    let hfont = unsafe {
-        CreateFontW(
-            font_height,
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            1, // DEFAULT_CHARSET
-            0, // OUT_DEFAULT_PRECIS
-            0, // CLIP_DEFAULT_PRECIS
-            CLEARTYPE_QUALITY as u32,
-            0, // DEFAULT_PITCH | FF_DONTCARE
-            font_face.as_ptr(),
-        )
-    };
+    let font = create_ui_font(dpi_x);
 
     let icon_small = OwnedIcon::from_ico_bytes(ICO_APP, s(16).clamp(16, 48));
     let icon_big = OwnedIcon::from_ico_bytes(ICO_APP, s(32).clamp(24, 64));
@@ -249,7 +261,7 @@ pub fn open_or_focus(owner_hwnd: HWND, current: &Config, lang: Lang) {
         }
     }
 
-    build_controls(hwnd, hinstance, hfont, strings, scale);
+    let controls = build_controls(hwnd, hinstance, font.0, strings, scale);
 
     let mut initial_cfg = current.clone();
     initial_cfg.autostart = autostart::is_enabled();
@@ -259,7 +271,8 @@ pub fn open_or_focus(owner_hwnd: HWND, current: &Config, lang: Lang) {
         owner_hwnd,
         base_config: initial_cfg,
         lang,
-        _font: OwnedFont(hfont),
+        controls,
+        _font: font,
         _icon_small: icon_small,
         _icon_big: icon_big,
     });
@@ -283,20 +296,47 @@ fn build_controls(
     hfont: HFONT,
     strings: &'static Strings,
     scale: f32,
-) {
+) -> Vec<(HWND, Rect2i)> {
     let s = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
-    let margin = s(16);
-    let label_w = s(200);
-    let field_x = margin + label_w + s(8);
-    let field_w = s(460) - field_x - margin;
-    let row_h = s(24);
-    let step_y = s(32);
+    let mut layout = Vec::with_capacity(24);
+    let mut record = |ctrl: HWND, x: i32, y: i32, w: i32, h: i32| {
+        if !ctrl.is_null() {
+            layout.push((ctrl, Rect2i::new(x, y, x + w, y + h)));
+        }
+    };
+
+    let margin = 16;
+    let label_w = 200;
+    let field_x = margin + label_w + 8;
+    let field_w = LOGICAL_CLIENT_W - field_x - margin;
+    let row_h = 24;
+    let step_y = 32;
 
     let mut y = margin;
 
     // 1. Disparador
-    create_label(hwnd, hinstance, hfont, strings.settings_trigger, margin, y, label_w, row_h);
-    let cb_trigger = create_combobox(hwnd, hinstance, hfont, IDC_TRIGGER, field_x, y, field_w, s(180));
+    let lbl = create_label(
+        hwnd,
+        hinstance,
+        hfont,
+        strings.settings_trigger,
+        s(margin),
+        s(y),
+        s(label_w),
+        s(row_h),
+    );
+    record(lbl, margin, y, label_w, row_h);
+    let cb_trigger = create_combobox(
+        hwnd,
+        hinstance,
+        hfont,
+        IDC_TRIGGER,
+        s(field_x),
+        s(y),
+        s(field_w),
+        s(180),
+    );
+    record(cb_trigger, field_x, y, field_w, 180);
     for item in [
         strings.settings_trigger_alt,
         strings.settings_trigger_xbutton1,
@@ -309,8 +349,28 @@ fn build_controls(
     y += step_y;
 
     // 2. Backend
-    create_label(hwnd, hinstance, hfont, strings.settings_backend, margin, y, label_w, row_h);
-    let cb_backend = create_combobox(hwnd, hinstance, hfont, IDC_BACKEND, field_x, y, field_w, s(140));
+    let lbl = create_label(
+        hwnd,
+        hinstance,
+        hfont,
+        strings.settings_backend,
+        s(margin),
+        s(y),
+        s(label_w),
+        s(row_h),
+    );
+    record(lbl, margin, y, label_w, row_h);
+    let cb_backend = create_combobox(
+        hwnd,
+        hinstance,
+        hfont,
+        IDC_BACKEND,
+        s(field_x),
+        s(y),
+        s(field_w),
+        s(140),
+    );
+    record(cb_backend, field_x, y, field_w, 140);
     for item in [
         strings.settings_backend_auto,
         strings.settings_backend_touchpad,
@@ -321,109 +381,242 @@ fn build_controls(
     y += step_y;
 
     // 3. Sensibilidad
-    create_label(hwnd, hinstance, hfont, strings.settings_sensitivity, margin, y, label_w, row_h);
-    create_edit(hwnd, hinstance, hfont, IDC_SENSITIVITY, field_x, y, s(100), row_h);
+    let lbl = create_label(
+        hwnd,
+        hinstance,
+        hfont,
+        strings.settings_sensitivity,
+        s(margin),
+        s(y),
+        s(label_w),
+        s(row_h),
+    );
+    record(lbl, margin, y, label_w, row_h);
+    let ctrl = create_edit(
+        hwnd,
+        hinstance,
+        hfont,
+        IDC_SENSITIVITY,
+        s(field_x),
+        s(y),
+        s(100),
+        s(row_h),
+    );
+    record(ctrl, field_x, y, 100, row_h);
     y += step_y;
 
     // 4. Suavizado
-    create_label(hwnd, hinstance, hfont, strings.settings_smoothing, margin, y, label_w, row_h);
-    create_edit(hwnd, hinstance, hfont, IDC_SMOOTHING, field_x, y, s(100), row_h);
+    let lbl = create_label(
+        hwnd,
+        hinstance,
+        hfont,
+        strings.settings_smoothing,
+        s(margin),
+        s(y),
+        s(label_w),
+        s(row_h),
+    );
+    record(lbl, margin, y, label_w, row_h);
+    let ctrl = create_edit(
+        hwnd,
+        hinstance,
+        hfont,
+        IDC_SMOOTHING,
+        s(field_x),
+        s(y),
+        s(100),
+        s(row_h),
+    );
+    record(ctrl, field_x, y, 100, row_h);
     y += step_y;
 
     // 5. Tiempo de liberación
-    create_label(hwnd, hinstance, hfont, strings.settings_timeout, margin, y, label_w, row_h);
-    create_edit(hwnd, hinstance, hfont, IDC_TIMEOUT, field_x, y, s(100), row_h);
+    let lbl = create_label(
+        hwnd,
+        hinstance,
+        hfont,
+        strings.settings_timeout,
+        s(margin),
+        s(y),
+        s(label_w),
+        s(row_h),
+    );
+    record(lbl, margin, y, label_w, row_h);
+    let ctrl = create_edit(
+        hwnd,
+        hinstance,
+        hfont,
+        IDC_TIMEOUT,
+        s(field_x),
+        s(y),
+        s(100),
+        s(row_h),
+    );
+    record(ctrl, field_x, y, 100, row_h);
     y += step_y;
 
     // 6. Invertir zoom
-    create_checkbox(
+    let ctrl = create_checkbox(
         hwnd,
         hinstance,
         hfont,
         IDC_INVERT,
         strings.settings_invert_zoom,
-        field_x,
-        y,
-        field_w,
-        row_h,
+        s(field_x),
+        s(y),
+        s(field_w),
+        s(row_h),
     );
+    record(ctrl, field_x, y, field_w, row_h);
     y += step_y;
 
     // 7. Atajo de pausa
-    create_label(hwnd, hinstance, hfont, strings.settings_pause_hotkey, margin, y, label_w, row_h);
-    create_edit(hwnd, hinstance, hfont, IDC_PAUSE_HOTKEY, field_x, y, field_w, row_h);
+    let lbl = create_label(
+        hwnd,
+        hinstance,
+        hfont,
+        strings.settings_pause_hotkey,
+        s(margin),
+        s(y),
+        s(label_w),
+        s(row_h),
+    );
+    record(lbl, margin, y, label_w, row_h);
+    let ctrl = create_edit(
+        hwnd,
+        hinstance,
+        hfont,
+        IDC_PAUSE_HOTKEY,
+        s(field_x),
+        s(y),
+        s(field_w),
+        s(row_h),
+    );
+    record(ctrl, field_x, y, field_w, row_h);
     y += step_y;
 
     // 8. Apps excluidas
-    create_label(hwnd, hinstance, hfont, strings.settings_excluded_apps, margin, y, label_w, row_h);
-    create_edit(hwnd, hinstance, hfont, IDC_EXCLUDED_APPS, field_x, y, field_w, row_h);
+    let lbl = create_label(
+        hwnd,
+        hinstance,
+        hfont,
+        strings.settings_excluded_apps,
+        s(margin),
+        s(y),
+        s(label_w),
+        s(row_h),
+    );
+    record(lbl, margin, y, label_w, row_h);
+    let ctrl = create_edit(
+        hwnd,
+        hinstance,
+        hfont,
+        IDC_EXCLUDED_APPS,
+        s(field_x),
+        s(y),
+        s(field_w),
+        s(row_h),
+    );
+    record(ctrl, field_x, y, field_w, row_h);
     y += step_y;
 
     // 9. Idioma
-    create_label(hwnd, hinstance, hfont, strings.settings_language, margin, y, label_w, row_h);
-    let cb_lang = create_combobox(hwnd, hinstance, hfont, IDC_LANGUAGE, field_x, y, field_w, s(140));
-    for item in [strings.settings_language_auto, "Español (es)", "English (en)"] {
+    let lbl = create_label(
+        hwnd,
+        hinstance,
+        hfont,
+        strings.settings_language,
+        s(margin),
+        s(y),
+        s(label_w),
+        s(row_h),
+    );
+    record(lbl, margin, y, label_w, row_h);
+    let cb_lang = create_combobox(
+        hwnd,
+        hinstance,
+        hfont,
+        IDC_LANGUAGE,
+        s(field_x),
+        s(y),
+        s(field_w),
+        s(140),
+    );
+    record(cb_lang, field_x, y, field_w, 140);
+    for item in [
+        strings.settings_language_auto,
+        "Español (es)",
+        "English (en)",
+    ] {
         combo_add_string(cb_lang, item);
     }
     y += step_y;
 
     // 10. Autoinicio
-    create_checkbox(
+    let ctrl = create_checkbox(
         hwnd,
         hinstance,
         hfont,
         IDC_AUTOSTART,
         strings.settings_autostart,
-        field_x,
-        y,
-        field_w,
-        row_h,
+        s(field_x),
+        s(y),
+        s(field_w),
+        s(row_h),
     );
-    y += step_y + s(12);
+    record(ctrl, field_x, y, field_w, row_h);
+    y += step_y + 12;
 
     // Barra inferior de botones
-    let btn_h = s(28);
-    let reset_w = s(112);
-    let action_w = s(92);
-    let gap = s(8);
-    let right_edge = s(460) - margin;
+    let btn_h = 28;
+    let reset_w = 112;
+    let action_w = 92;
+    let gap = 8;
+    let right_edge = LOGICAL_CLIENT_W - margin;
 
-    create_button(
+    let ctrl = create_button(
         hwnd,
         hinstance,
         hfont,
         IDC_BTN_RESET,
         strings.settings_reset,
-        margin,
-        y,
-        reset_w,
-        btn_h,
+        s(margin),
+        s(y),
+        s(reset_w),
+        s(btn_h),
         false,
     );
-    create_button(
+    record(ctrl, margin, y, reset_w, btn_h);
+    let save_x = right_edge - action_w * 2 - gap;
+    let ctrl = create_button(
         hwnd,
         hinstance,
         hfont,
         IDOK,
         strings.settings_save,
-        right_edge - action_w * 2 - gap,
-        y,
-        action_w,
-        btn_h,
+        s(save_x),
+        s(y),
+        s(action_w),
+        s(btn_h),
         true,
     );
-    create_button(
+    record(ctrl, save_x, y, action_w, btn_h);
+    let cancel_x = right_edge - action_w;
+    let ctrl = create_button(
         hwnd,
         hinstance,
         hfont,
         IDCANCEL,
         strings.settings_cancel,
-        right_edge - action_w,
-        y,
-        action_w,
-        btn_h,
+        s(cancel_x),
+        s(y),
+        s(action_w),
+        s(btn_h),
         false,
     );
+    record(ctrl, cancel_x, y, action_w, btn_h);
+
+    layout
 }
 
 fn populate_controls(hwnd: HWND, cfg: &Config) {
@@ -467,25 +660,45 @@ fn handle_save(hwnd: HWND, state: &SettingsWndState) {
     let timeout_raw = get_control_text(hwnd, IDC_TIMEOUT);
 
     let Ok(sens) = sens_raw.trim().parse::<f32>() else {
-        show_warning(hwnd, strings.settings_validation_title, strings.settings_invalid_number);
+        show_warning(
+            hwnd,
+            strings.settings_validation_title,
+            strings.settings_invalid_number,
+        );
         return;
     };
     let Ok(smoothing_ms) = smooth_raw.trim().parse::<u32>() else {
-        show_warning(hwnd, strings.settings_validation_title, strings.settings_invalid_number);
+        show_warning(
+            hwnd,
+            strings.settings_validation_title,
+            strings.settings_invalid_number,
+        );
         return;
     };
     let Ok(timeout_ms) = timeout_raw.trim().parse::<u64>() else {
-        show_warning(hwnd, strings.settings_validation_title, strings.settings_invalid_number);
+        show_warning(
+            hwnd,
+            strings.settings_validation_title,
+            strings.settings_invalid_number,
+        );
         return;
     };
     if !sens.is_finite() {
-        show_warning(hwnd, strings.settings_validation_title, strings.settings_invalid_number);
+        show_warning(
+            hwnd,
+            strings.settings_validation_title,
+            strings.settings_invalid_number,
+        );
         return;
     }
 
     let pause_hotkey = get_control_text(hwnd, IDC_PAUSE_HOTKEY).trim().to_string();
     if ParsedHotkey::parse(&pause_hotkey).is_err() {
-        show_warning(hwnd, strings.settings_validation_title, strings.settings_invalid_hotkey);
+        show_warning(
+            hwnd,
+            strings.settings_validation_title,
+            strings.settings_invalid_hotkey,
+        );
         return;
     }
 
@@ -535,11 +748,20 @@ fn handle_save(hwnd: HWND, state: &SettingsWndState) {
 
     let _ = autostart::set_enabled(autostart_enabled);
 
+    let mut hotkey_conflict = false;
     if !state.owner_hwnd.is_null() {
-        // SAFETY: Notifica al `TrayHost` para aplicar la recarga en caliente de inmediato.
-        unsafe {
-            PostMessageW(state.owner_hwnd, WM_APP_SETTINGS_SAVED, 0, 0);
-        }
+        // SAFETY: `TrayHost` vive en el mismo hilo UI; `SendMessageW` aplica recarga síncrona
+        // y devuelve `1` si `RegisterHotKey` falló por conflicto con otra aplicación.
+        hotkey_conflict =
+            unsafe { SendMessageW(state.owner_hwnd, WM_APP_SETTINGS_SAVED, 0, 0) } != 0;
+    }
+
+    if hotkey_conflict {
+        show_warning(
+            hwnd,
+            strings.settings_hotkey_conflict_title,
+            strings.settings_hotkey_conflict_msg,
+        );
     }
 
     // SAFETY: Cierra limpiamente la ventana tras guardar.
@@ -553,10 +775,16 @@ fn show_warning(hwnd: HWND, title: &str, text: &str) {
     let text_w = to_wide_nul(text);
     // SAFETY: `title_w` y `text_w` están terminadas en nulo.
     unsafe {
-        MessageBoxW(hwnd, text_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONWARNING);
+        MessageBoxW(
+            hwnd,
+            text_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_label(
     parent: HWND,
     hinstance: *mut c_void,
@@ -566,7 +794,7 @@ fn create_label(
     y: i32,
     w: i32,
     h: i32,
-) {
+) -> HWND {
     let cls = to_wide_nul("STATIC");
     let txt = to_wide_nul(text);
     // SAFETY: Crea control hijo estándar `STATIC`.
@@ -587,8 +815,10 @@ fn create_label(
         )
     };
     apply_font(ctrl, hfont);
+    ctrl
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_edit(
     parent: HWND,
     hinstance: *mut c_void,
@@ -622,6 +852,7 @@ fn create_edit(
     ctrl
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_combobox(
     parent: HWND,
     hinstance: *mut c_void,
@@ -655,6 +886,7 @@ fn create_combobox(
     ctrl
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_checkbox(
     parent: HWND,
     hinstance: *mut c_void,
@@ -828,8 +1060,8 @@ unsafe extern "system" fn settings_wnd_proc(
             let cmd_id = (w_param & 0xFFFF) as i32;
             match cmd_id {
                 IDOK => {
-                    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
-                        as *mut SettingsWndState;
+                    let ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsWndState;
                     if !ptr.is_null() {
                         // SAFETY: `ptr` es válido mientras no haya llegado `WM_NCDESTROY`.
                         let state = unsafe { &*ptr };
@@ -851,6 +1083,69 @@ unsafe extern "system" fn settings_wnd_proc(
                 _ => {}
             }
         }
+        WM_DPICHANGED => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsWndState;
+            if !ptr.is_null() && l_param != 0 {
+                // SAFETY: `ptr` es válido antes de `WM_NCDESTROY` y `l_param` apunta a `RECT`.
+                let state = unsafe { &mut *ptr };
+                let new_dpi = ((w_param & 0xFFFF) as u32).clamp(72, 384);
+                let scale = new_dpi as f32 / 96.0;
+                let s = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
+                let suggested = unsafe { &*(l_param as *const RECT) };
+
+                let mut wr = RECT {
+                    left: 0,
+                    top: 0,
+                    right: s(LOGICAL_CLIENT_W),
+                    bottom: s(LOGICAL_CLIENT_H),
+                };
+                unsafe {
+                    AdjustWindowRectExForDpi(&mut wr, SETTINGS_WND_STYLE, 0, 0, new_dpi);
+                    SetWindowPos(
+                        hwnd,
+                        ptr::null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        wr.right - wr.left,
+                        wr.bottom - wr.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+
+                state._font = create_ui_font(new_dpi);
+                state._icon_small = OwnedIcon::from_ico_bytes(ICO_APP, s(16).clamp(16, 48));
+                state._icon_big = OwnedIcon::from_ico_bytes(ICO_APP, s(32).clamp(24, 64));
+                if let Some(ref ic) = state._icon_small {
+                    unsafe {
+                        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, ic.raw() as LPARAM);
+                    }
+                }
+                if let Some(ref ic) = state._icon_big {
+                    unsafe {
+                        SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, ic.raw() as LPARAM);
+                    }
+                }
+
+                let hfont = state._font.0;
+                for &(ctrl, rect) in &state.controls {
+                    unsafe {
+                        SendMessageW(ctrl, WM_SETFONT, hfont as WPARAM, 0);
+                        MoveWindow(
+                            ctrl,
+                            s(rect.left),
+                            s(rect.top),
+                            s(rect.width()),
+                            s(rect.height()),
+                            1,
+                        );
+                    }
+                }
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 1);
+                }
+            }
+            return 0;
+        }
         WM_CLOSE => {
             unsafe {
                 DestroyWindow(hwnd);
@@ -859,8 +1154,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_NCDESTROY => {
             ACTIVE_SETTINGS_HWND.store(0, Ordering::Release);
-            let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
-                as *mut SettingsWndState;
+            let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut SettingsWndState;
             if !ptr.is_null() {
                 // SAFETY: Recupera propiedad del `Box` asignado en `open_or_focus` para liberar
                 // `HFONT`, `HICON` y memoria asociada exactamente una vez.

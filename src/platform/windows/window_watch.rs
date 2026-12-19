@@ -1,8 +1,8 @@
 use std::ptr;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, POINT};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, HWND, POINT};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -14,12 +14,29 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::WinError;
 use super::hook;
+use super::integrity::{self, HandleGuard};
 use crate::core::filter::AppFilter;
 
 static EXCLUDED_FILTER: RwLock<AppFilter> = RwLock::new(AppFilter::new_const());
 static HAS_EXCLUDED_APPS: AtomicBool = AtomicBool::new(false);
+static SELF_INTEGRITY_RID: AtomicU32 = AtomicU32::new(0);
+static SELF_NEEDS_UIPI_CHECK: AtomicBool = AtomicBool::new(true);
 static CACHED_ROOT_HWND: AtomicIsize = AtomicIsize::new(0);
-static CACHED_IS_EXCLUDED: AtomicBool = AtomicBool::new(false);
+static CACHED_IS_BYPASSED: AtomicBool = AtomicBool::new(false);
+
+/// Inicializa y cachea el nivel de integridad propio para detectar ventanas bloqueadas por UIPI
+/// dentro de `WH_MOUSE_LL` sin asignaciones en heap.
+pub fn init_self_integrity() {
+    let (rid, _elevated) = integrity::query_current_process_integrity();
+    SELF_INTEGRITY_RID.store(rid.unwrap_or(0), Ordering::Release);
+    let needs_check = match rid {
+        Some(r) => r < integrity::SECURITY_MANDATORY_SYSTEM_RID,
+        None => true,
+    };
+    SELF_NEEDS_UIPI_CHECK.store(needs_check, Ordering::Release);
+    CACHED_ROOT_HWND.store(0, Ordering::Release);
+    CACHED_IS_BYPASSED.store(false, Ordering::Release);
+}
 
 /// Actualiza la lista de aplicaciones excluidas y pre-calienta el caché con la ventana actual.
 pub fn set_excluded_apps(filter: AppFilter) {
@@ -29,9 +46,9 @@ pub fn set_excluded_apps(filter: AppFilter) {
     }
     HAS_EXCLUDED_APPS.store(has_entries, Ordering::Release);
     CACHED_ROOT_HWND.store(0, Ordering::Release);
-    CACHED_IS_EXCLUDED.store(false, Ordering::Release);
+    CACHED_IS_BYPASSED.store(false, Ordering::Release);
 
-    if has_entries {
+    if has_entries || SELF_NEEDS_UIPI_CHECK.load(Ordering::Acquire) {
         // SAFETY: `GetForegroundWindow` no tiene precondiciones de memoria.
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_null() {
@@ -40,11 +57,14 @@ pub fn set_excluded_apps(filter: AppFilter) {
     }
 }
 
-/// Consulta rápida para `WH_MOUSE_LL`: devuelve `true` si la ventana bajo `(x, y)` pertenece a
-/// `excluded_apps`. Usa caché O(1) por `HWND` raíz y un buffer fijo en stack en *cache miss*.
+/// Consulta rápida para `WH_MOUSE_LL`: devuelve `true` si la ventana bajo `(x, y)` está bloqueada
+/// por UIPI (elevada/protegida) o pertenece a `excluded_apps`. Usa caché O(1) por `HWND` raíz y
+/// únicamente buffers fijos en stack en *cache miss*.
 #[inline]
-pub fn is_point_excluded(x: i32, y: i32) -> bool {
-    if !HAS_EXCLUDED_APPS.load(Ordering::Acquire) {
+pub fn is_point_bypassed(x: i32, y: i32) -> bool {
+    let check_excl = HAS_EXCLUDED_APPS.load(Ordering::Acquire);
+    let check_uipi = SELF_NEEDS_UIPI_CHECK.load(Ordering::Acquire);
+    if !check_excl && !check_uipi {
         return false;
     }
 
@@ -61,13 +81,13 @@ pub fn is_point_excluded(x: i32, y: i32) -> bool {
     }
 
     if CACHED_ROOT_HWND.load(Ordering::Acquire) == root_key {
-        return CACHED_IS_EXCLUDED.load(Ordering::Acquire);
+        return CACHED_IS_BYPASSED.load(Ordering::Acquire);
     }
 
-    let excluded = check_hwnd_excluded_no_alloc(root);
-    CACHED_IS_EXCLUDED.store(excluded, Ordering::Release);
+    let bypassed = check_hwnd_bypassed_no_alloc(root, check_excl, check_uipi);
+    CACHED_IS_BYPASSED.store(bypassed, Ordering::Release);
     CACHED_ROOT_HWND.store(root_key, Ordering::Release);
-    excluded
+    bypassed
 }
 
 fn root_window_of(hwnd: HWND) -> HWND {
@@ -77,7 +97,9 @@ fn root_window_of(hwnd: HWND) -> HWND {
 }
 
 fn warm_cache_for_hwnd(hwnd: HWND) {
-    if !HAS_EXCLUDED_APPS.load(Ordering::Acquire) {
+    let check_excl = HAS_EXCLUDED_APPS.load(Ordering::Acquire);
+    let check_uipi = SELF_NEEDS_UIPI_CHECK.load(Ordering::Acquire);
+    if !check_excl && !check_uipi {
         return;
     }
     let root = root_window_of(hwnd);
@@ -85,14 +107,14 @@ fn warm_cache_for_hwnd(hwnd: HWND) {
     if root_key == 0 {
         return;
     }
-    let excluded = check_hwnd_excluded_no_alloc(root);
-    CACHED_IS_EXCLUDED.store(excluded, Ordering::Release);
+    let bypassed = check_hwnd_bypassed_no_alloc(root, check_excl, check_uipi);
+    CACHED_IS_BYPASSED.store(bypassed, Ordering::Release);
     CACHED_ROOT_HWND.store(root_key, Ordering::Release);
 }
 
-/// Evalúa si el proceso dueño de `hwnd` coincide con `excluded_apps` usando únicamente un buffer
-/// en stack de 512 unidades UTF-16 (cero asignaciones en heap y `try_read` no bloqueante).
-fn check_hwnd_excluded_no_alloc(hwnd: HWND) -> bool {
+/// Evalúa UIPI y `excluded_apps` usando únicamente buffers fijos en stack y `try_read` no
+/// bloqueante (cero asignaciones en heap dentro del callback `WH_MOUSE_LL`).
+fn check_hwnd_bypassed_no_alloc(hwnd: HWND, check_excl: bool, check_uipi: bool) -> bool {
     let mut pid: u32 = 0;
     // SAFETY: `hwnd` es válido y `pid` apunta a un `u32` en stack.
     unsafe {
@@ -102,22 +124,33 @@ fn check_hwnd_excluded_no_alloc(hwnd: HWND) -> bool {
         return false;
     }
 
-    // SAFETY: Solicita permiso mínimo de consulta de nombre de imagen (funciona sin Admin para
-    // procesos del mismo nivel de integridad; en procesos protegidos devuelve nulo y se maneja).
+    // SAFETY: Solicita permiso mínimo de consulta de información limitada del proceso destino.
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if proc_handle.is_null() {
+        // SAFETY: `GetLastError` refleja el fallo inmediato de `OpenProcess`.
+        let err = unsafe { GetLastError() };
+        return err == ERROR_ACCESS_DENIED;
+    }
+    let proc_guard = HandleGuard(proc_handle);
+
+    if check_uipi {
+        let raw_self = SELF_INTEGRITY_RID.load(Ordering::Acquire);
+        let self_rid = (raw_self != 0).then_some(raw_self);
+        let target_integrity = integrity::query_process_integrity(proc_guard.0);
+        if integrity::is_uipi_blocked(self_rid, target_integrity) {
+            return true;
+        }
+    }
+
+    if !check_excl {
         return false;
     }
 
     let mut path_buf = [0u16; 512];
     let mut len = path_buf.len() as u32;
-    // SAFETY: `proc_handle` es válido, `path_buf` tiene capacidad `len` unidades UTF-16.
-    let ok = unsafe { QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut len) };
-    // SAFETY: `proc_handle` se cierra determinísticamente antes de salir de esta función.
-    unsafe {
-        CloseHandle(proc_handle);
-    }
-
+    // SAFETY: `proc_guard.0` es válido y `path_buf` tiene capacidad `len` unidades UTF-16.
+    let ok =
+        unsafe { QueryFullProcessImageNameW(proc_guard.0, 0, path_buf.as_mut_ptr(), &mut len) };
     if ok == 0 || len == 0 {
         return false;
     }
@@ -129,8 +162,8 @@ fn check_hwnd_excluded_no_alloc(hwnd: HWND) -> bool {
     }
 }
 
-/// Wrapper RAII sobre `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` para pre-calentar `excluded_apps`
-/// y cancelar cualquier gesto activo inmediatamente al cambiar de ventana.
+/// Wrapper RAII sobre `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` para pre-calentar el caché de
+/// UIPI/`excluded_apps` y cancelar cualquier gesto activo al cambiar de ventana.
 pub struct WindowWatcher {
     hook: HWINEVENTHOOK,
 }

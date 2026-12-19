@@ -66,6 +66,8 @@ pub enum TextKey {
     SettingsValidationTitle,
     SettingsInvalidNumber,
     SettingsInvalidHotkey,
+    SettingsHotkeyConflictTitle,
+    SettingsHotkeyConflictMsg,
 }
 
 /// Catálogo de cadenas de interfaz (cero asignaciones para idiomas embebidos).
@@ -109,6 +111,8 @@ pub struct Strings {
     pub settings_validation_title: &'static str,
     pub settings_invalid_number: &'static str,
     pub settings_invalid_hotkey: &'static str,
+    pub settings_hotkey_conflict_title: &'static str,
+    pub settings_hotkey_conflict_msg: &'static str,
 }
 
 impl Strings {
@@ -159,6 +163,8 @@ impl Strings {
             TextKey::SettingsValidationTitle => self.settings_validation_title,
             TextKey::SettingsInvalidNumber => self.settings_invalid_number,
             TextKey::SettingsInvalidHotkey => self.settings_invalid_hotkey,
+            TextKey::SettingsHotkeyConflictTitle => self.settings_hotkey_conflict_title,
+            TextKey::SettingsHotkeyConflictMsg => self.settings_hotkey_conflict_msg,
         }
     }
 }
@@ -202,6 +208,8 @@ const ES: Strings = Strings {
     settings_validation_title: "DualZoom — Valor inválido",
     settings_invalid_number: "Revisa los valores numéricos (sensibilidad, suavizado y liberación).",
     settings_invalid_hotkey: "El atajo de pausa no es válido (ej. Ctrl+Alt+Z, F12 o vacío).",
+    settings_hotkey_conflict_title: "DualZoom — Conflicto de atajo",
+    settings_hotkey_conflict_msg: "La configuración se guardó, pero el atajo de pausa ya está en uso por otra aplicación. Elige otra combinación o déjalo vacío.",
 };
 
 const EN: Strings = Strings {
@@ -243,6 +251,8 @@ const EN: Strings = Strings {
     settings_validation_title: "DualZoom — Invalid value",
     settings_invalid_number: "Check the numeric fields (sensitivity, smoothing, and timeout).",
     settings_invalid_hotkey: "The pause hotkey is invalid (e.g. Ctrl+Alt+Z, F12, or empty).",
+    settings_hotkey_conflict_title: "DualZoom — Hotkey conflict",
+    settings_hotkey_conflict_msg: "Settings were saved, but the pause hotkey is already in use by another application. Choose a different combination or leave it empty.",
 };
 
 #[cfg(test)]
@@ -297,11 +307,17 @@ mod tests {
             TextKey::SettingsValidationTitle,
             TextKey::SettingsInvalidNumber,
             TextKey::SettingsInvalidHotkey,
+            TextKey::SettingsHotkeyConflictTitle,
+            TextKey::SettingsHotkeyConflictMsg,
         ];
         for lang in [Lang::Es, Lang::En] {
             let s = Strings::for_lang(lang);
             for key in all_keys {
-                assert!(!s.get(key).is_empty(), "clave vacía {key:?} para {:?}", lang);
+                assert!(
+                    !s.get(key).is_empty(),
+                    "clave vacía {key:?} para {:?}",
+                    lang
+                );
             }
         }
     }

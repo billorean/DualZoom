@@ -15,7 +15,7 @@ use platform::windows::{
     WinError, autostart, diagnose, dpi,
     instance::{InstanceAcquire, SingleInstance},
     paths, settings_window,
-    tray::TrayHost,
+    tray::{self, TrayHost},
 };
 
 static ABORT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -41,7 +41,7 @@ fn main() -> ExitCode {
         CliCommand::Version => {
             attach_parent_console_if_needed();
             println!(
-                "DualZoom {} — Trackpad pinch-to-zoom for your mouse",
+                "DualZoom {} - Trackpad pinch-to-zoom for your mouse",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -54,7 +54,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(target_os = "windows"))]
             {
-                eprintln!("DualZoom solo está implementado para Windows.");
+                eprintln!("DualZoom is only implemented for Windows.");
                 ExitCode::FAILURE
             }
         }
@@ -69,7 +69,7 @@ fn main() -> ExitCode {
             #[cfg(not(target_os = "windows"))]
             {
                 let _ = opts;
-                eprintln!("DualZoom solo está implementado para Windows.");
+                eprintln!("DualZoom is only implemented for Windows.");
                 ExitCode::FAILURE
             }
         }
@@ -97,20 +97,23 @@ fn run_windows(opts: RunOptions) -> ExitCode {
     }
 
     if let Err(err) = dpi::enable_per_monitor_v2() {
-        eprintln!("Error al activar PerMonitorV2: {err}");
+        eprintln!("Failed to enable PerMonitorV2 DPI awareness: {err}");
         return ExitCode::FAILURE;
     }
 
     let _single_instance = match SingleInstance::acquire_default() {
         Ok(InstanceAcquire::Acquired(guard)) => guard,
         Ok(InstanceAcquire::AlreadyRunning) => {
+            if !opts.minimized {
+                let _ = tray::notify_existing_instance_show_settings();
+            }
             if opts.verbose {
-                eprintln!("DualZoom ya está en ejecución.");
+                eprintln!("DualZoom is already running.");
             }
             return ExitCode::SUCCESS;
         }
         Err(err) => {
-            eprintln!("Error al adquirir el bloqueo de instancia única: {err}");
+            eprintln!("Failed to acquire single-instance mutex: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -135,7 +138,7 @@ fn run_windows(opts: RunOptions) -> ExitCode {
     let host = match TrayHost::start(loaded.config.clone(), opts.backend_override, opts.verbose) {
         Ok(h) => h,
         Err(err) => {
-            eprintln!("Error iniciando DualZoom: {err}");
+            eprintln!("Failed to start DualZoom: {err}");
             MAIN_THREAD_ID.store(0, Ordering::Release);
             return ExitCode::FAILURE;
         }
@@ -143,21 +146,21 @@ fn run_windows(opts: RunOptions) -> ExitCode {
 
     if opts.verbose {
         println!(
-            "=== DualZoom {} — Trackpad pinch-to-zoom for your mouse ===",
+            "=== DualZoom {} - Trackpad pinch-to-zoom for your mouse ===",
             env!("CARGO_PKG_VERSION")
         );
         println!("Config:      {}", loaded.path.display());
-        println!("Idioma:      {}", host.active_lang().code());
+        println!("UI language: {}", host.active_lang().code());
         println!("Backend:     {}", host.active_backend());
         println!(
-            "Disparador:  {} | sensitivity={:.2} | smoothing_ms={} | timeout_ms={}",
+            "Trigger:     {} | sensitivity={:.2} | smoothing_ms={} | timeout_ms={}",
             loaded.config.trigger,
             loaded.config.sensitivity,
             loaded.config.smoothing_ms,
             loaded.config.gesture_timeout_ms
         );
-        println!("Autoinicio:  {}", autostart::is_enabled());
-        println!("Minimizado:  {}", opts.minimized);
+        println!("Autostart:   {}", autostart::is_enabled());
+        println!("Minimized:   {}", opts.minimized);
     }
 
     let mut msg = MSG {
@@ -175,7 +178,7 @@ fn run_windows(opts: RunOptions) -> ExitCode {
         let status = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
         if status <= 0 {
             if status < 0 {
-                eprintln!("Error en GetMessageW: {}", WinError::last("GetMessageW"));
+                eprintln!("GetMessageW error: {}", WinError::last("GetMessageW"));
             }
             break;
         }
@@ -233,19 +236,19 @@ fn install_ctrl_handler() -> Result<(), WinError> {
 
 fn print_usage() {
     println!(
-        "DualZoom {} — Trackpad pinch-to-zoom for your mouse\n\
+        "DualZoom {} - Trackpad pinch-to-zoom for your mouse\n\
          \n\
-         Uso:\n\
-         \x20 dualzoom [opciones]\n\
+         Usage:\n\
+         \x20 dualzoom [options]\n\
          \n\
-         Opciones:\n\
-         \x20 --minimized                    Inicia discretamente en la bandeja del sistema\n\
-         \x20 --diagnose                     Muestra diagnóstico de entorno, DPI y config.ini\n\
+         Options:\n\
+         \x20 --minimized                    Start quietly in the system tray\n\
+         \x20 --diagnose                     Print environment, DPI, UIPI, backend, and config diagnostics\n\
          \x20 --backend <auto|touchpad|touch>\n\
-         \x20                                Sobreescribe temporalmente el motor de inyección\n\
-         \x20 --verbose, -v                  Muestra trazas de eventos del worker en consola\n\
-         \x20 --version, -V                  Muestra la versión\n\
-         \x20 --help, -h                     Muestra esta ayuda",
+         \x20                                Temporarily override the injection backend\n\
+         \x20 --verbose, -v                  Log worker state transitions to the parent console\n\
+         \x20 --version, -V                  Show version\n\
+         \x20 --help, -h                     Show this help",
         env!("CARGO_PKG_VERSION")
     );
 }

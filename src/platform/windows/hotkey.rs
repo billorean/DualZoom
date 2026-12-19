@@ -15,21 +15,27 @@ pub struct PauseHotkey {
     id: i32,
 }
 
+/// Convierte los modificadores de `ParsedHotkey` al bitmask `MOD_*` de Win32 con `MOD_NOREPEAT`.
+pub const fn modifiers_for(hotkey: ParsedHotkey) -> u32 {
+    let mut mods = MOD_NOREPEAT;
+    if hotkey.ctrl {
+        mods |= MOD_CONTROL;
+    }
+    if hotkey.alt {
+        mods |= MOD_ALT;
+    }
+    if hotkey.shift {
+        mods |= MOD_SHIFT;
+    }
+    if hotkey.win {
+        mods |= MOD_WIN;
+    }
+    mods
+}
+
 impl PauseHotkey {
     pub fn register(hwnd: HWND, hotkey: ParsedHotkey) -> Result<Self, WinError> {
-        let mut mods = MOD_NOREPEAT;
-        if hotkey.ctrl {
-            mods |= MOD_CONTROL;
-        }
-        if hotkey.alt {
-            mods |= MOD_ALT;
-        }
-        if hotkey.shift {
-            mods |= MOD_SHIFT;
-        }
-        if hotkey.win {
-            mods |= MOD_WIN;
-        }
+        let mods = modifiers_for(hotkey);
 
         // SAFETY: `hwnd` es una ventana válida del hilo actual y `mods`/`vk_code` están validados.
         let ok = unsafe { RegisterHotKey(hwnd, PAUSE_HOTKEY_ID, mods, hotkey.vk_code) };

@@ -69,8 +69,8 @@ pub fn set_enabled(enabled: bool) -> Result<(), WinError> {
     let name = to_wide_nul(VALUE_NAME);
 
     if enabled {
-        let exe_path = env::current_exe()
-            .map_err(|_| WinError::from_code("env::current_exe", 2))?;
+        let exe_path =
+            env::current_exe().map_err(|_| WinError::from_code("env::current_exe", 2))?;
         let command = format!("\"{}\" --minimized", exe_path.display());
         let wide_cmd = to_wide_nul(&command);
         let byte_len = (wide_cmd.len() * size_of::<u16>()) as u32;
@@ -93,7 +93,10 @@ pub fn set_enabled(enabled: bool) -> Result<(), WinError> {
         // SAFETY: `key.0` está abierto con `KEY_WRITE` y `name` es UTF-16 terminado en nulo.
         let status = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
         if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
-            return Err(WinError::from_code("RegDeleteValueW(Run\\DualZoom)", status));
+            return Err(WinError::from_code(
+                "RegDeleteValueW(Run\\DualZoom)",
+                status,
+            ));
         }
     }
 

@@ -111,7 +111,7 @@ static BUTTON_RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Estado del disparador de botón en el hilo dueño de `WH_MOUSE_LL` (cero `unsafe`).
-    static BUTTON_MACHINE: RefCell<ButtonTriggerMachine> = RefCell::new(ButtonTriggerMachine::new(5));
+    static BUTTON_MACHINE: RefCell<ButtonTriggerMachine> = const { RefCell::new(ButtonTriggerMachine::new(5)) };
 }
 
 /// Acceso al ring buffer compartido para el hilo *worker*.
@@ -239,7 +239,10 @@ impl MouseHook {
     /// `wake_event` debe permanecer válido al menos hasta que `MouseHook` sea destruido (`Drop`).
     pub fn install(wake_event: HANDLE, trigger: TriggerKind) -> Result<Self, WinError> {
         if wake_event.is_null() {
-            return Err(WinError::from_code("MouseHook::install(null wake_event)", 87));
+            return Err(WinError::from_code(
+                "MouseHook::install(null wake_event)",
+                87,
+            ));
         }
 
         if HOOK_INSTALLED
@@ -263,8 +266,9 @@ impl MouseHook {
 
         // SAFETY: `low_level_mouse_proc` cumple la firma exacta `HOOKPROC` (`extern "system"`).
         // Para `WH_MOUSE_LL`, `hmod = null` y `dwThreadId = 0` están oficialmente soportados.
-        let handle =
-            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), ptr::null_mut(), 0) };
+        let handle = unsafe {
+            SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), ptr::null_mut(), 0)
+        };
         if handle.is_null() {
             let err = WinError::last("SetWindowsHookExW(WH_MOUSE_LL)");
             WAKE_EVENT_HANDLE.store(ptr::null_mut(), Ordering::Release);
@@ -333,7 +337,7 @@ fn handle_modifier_trigger(msg: u32, info: &MSLLHOOKSTRUCT, trigger: TriggerKind
     if msg == WM_MOUSEWHEEL {
         let mods = read_modifier_state();
         if GestureStateMachine::should_intercept_modifier_wheel(trigger, mods)
-            && !window_watch::is_point_excluded(info.pt.x, info.pt.y)
+            && !window_watch::is_point_bypassed(info.pt.x, info.pt.y)
         {
             let delta = (info.mouseData >> 16) as i16;
             if delta != 0 {
@@ -381,7 +385,7 @@ fn handle_button_trigger(msg: u32, info: &MSLLHOOKSTRUCT, btn: MouseButton) -> b
     }
 
     if is_matching_button_down(msg, info.mouseData, btn) {
-        if window_watch::is_point_excluded(info.pt.x, info.pt.y) {
+        if window_watch::is_point_bypassed(info.pt.x, info.pt.y) {
             return false;
         }
         let action =

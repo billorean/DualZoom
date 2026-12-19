@@ -8,7 +8,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test-and-build:
@@ -21,6 +21,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 
       - name: Run unit tests
         run: cargo test --target x86_64-pc-windows-msvc --verbose
@@ -31,15 +38,23 @@ jobs:
       - name: Build release (aarch64-pc-windows-msvc)
         run: cargo build --release --target aarch64-pc-windows-msvc
 
-      - name: Verify embedded PE metadata (x64)
+      - name: Verify embedded PE metadata (x64 and ARM64)
         shell: pwsh
         run: |
-          $exe = Resolve-Path "target\x86_64-pc-windows-msvc\release\dualzoom.exe"
-          $vi = (Get-Item $exe).VersionInfo
-          Write-Host "ProductName=$($vi.ProductName) FileVersion=$($vi.FileVersion) Size=$((Get-Item $exe).Length) bytes"
-          if ($vi.ProductName -ne "DualZoom") { throw "Missing PE VersionInfo in x64 binary" }
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          foreach ($pair in @(
+            @{ Arch = "x64"; Path = "target\x86_64-pc-windows-msvc\release\dualzoom.exe" },
+            @{ Arch = "arm64"; Path = "target\aarch64-pc-windows-msvc\release\dualzoom.exe" }
+          )) {
+            $exe = Resolve-Path $pair.Path
+            $vi = (Get-Item $exe).VersionInfo
+            Write-Host "[$($pair.Arch)] ProductName=$($vi.ProductName) FileVersion=$($vi.FileVersion) ProductVersion=$($vi.ProductVersion) Size=$((Get-Item $exe).Length) bytes"
+            if ($vi.ProductName -ne "DualZoom") { throw "Missing ProductName in $($pair.Arch) binary" }
+            if ($vi.FileVersion -ne $ver) { throw "FileVersion mismatch in $($pair.Arch): expected $ver, got $($vi.FileVersion)" }
+            if ($vi.ProductVersion -ne $ver) { throw "ProductVersion mismatch in $($pair.Arch): expected $ver, got $($vi.ProductVersion)" }
+          }
 
-      - name: Package per-user installers with Inno Setup
+      - name: Package installers and portable archives
         shell: pwsh
         run: |
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
@@ -54,7 +69,23 @@ jobs:
           & $iscc "/DMyAppVersion=$ver" "/DMyNumericVersion=$numVer" "/DMyArch=arm64" "/DMyExePath=..\target\aarch64-pc-windows-msvc\release\dualzoom.exe" "installer\dualzoom.iss"
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup arm64 failed" }
 
-          Get-ChildItem dist\*.exe | Sort-Object Name | ForEach-Object {
+          foreach ($pair in @(
+            @{ Arch = "x64"; Exe = "target\x86_64-pc-windows-msvc\release\dualzoom.exe" },
+            @{ Arch = "arm64"; Exe = "target\aarch64-pc-windows-msvc\release\dualzoom.exe" }
+          )) {
+            $stage = Join-Path $env:RUNNER_TEMP "dualzoom-portable-$($pair.Arch)"
+            if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+            New-Item -ItemType Directory -Path $stage -Force | Out-Null
+            Copy-Item $pair.Exe (Join-Path $stage "dualzoom.exe")
+            Copy-Item "LICENSE" (Join-Path $stage "LICENSE")
+            Copy-Item "README.md" (Join-Path $stage "README.md")
+            Copy-Item "README.es.md" (Join-Path $stage "README.es.md")
+            $zipPath = "dist\DualZoom-$ver-$($pair.Arch)-portable.zip"
+            Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+            Remove-Item -Recurse -Force $stage
+          }
+
+          Get-ChildItem dist\*.exe, dist\*.zip | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
           } | Set-Content -Path dist\SHA256SUMS.txt -Encoding ASCII
@@ -64,11 +95,35 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dualzoom-installers
+          name: dualzoom-dist
           path: dist/*
 
+  release:
+    needs: test-and-build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $expectedTag = "v$ver"
+          if ("${{ github.ref_name }}" -ne $expectedTag) {
+            throw "Tag mismatch: got '${{ github.ref_name }}', expected '$expectedTag'"
+          }
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dualzoom-dist
+          path: dist
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*

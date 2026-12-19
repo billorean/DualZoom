@@ -109,7 +109,10 @@ impl ButtonTriggerMachine {
 
     #[cfg(test)]
     pub const fn is_holding_for_zoom(&self) -> bool {
-        matches!(self.phase, ButtonPhase::Pending { .. } | ButtonPhase::Zooming)
+        matches!(
+            self.phase,
+            ButtonPhase::Pending { .. } | ButtonPhase::Zooming
+        )
     }
 
     pub fn reset(&mut self) {
@@ -182,6 +185,18 @@ impl ButtonTriggerMachine {
 pub enum GesturePhase {
     Idle,
     Active,
+    /// Fase breve de asentamiento tras soltar el disparador para completar la interpolación.
+    Settling {
+        deadline_ms: u64,
+    },
+}
+
+/// Decisión devuelta al recibir la liberación explícita de un disparador de botón.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerReleaseDecision {
+    NoOp,
+    StartSettling,
+    EndNow,
 }
 
 /// Evento de rueda normalizado que entra en la máquina de estados.
@@ -218,6 +233,8 @@ pub enum TickDecision {
     Idle,
     /// Mantener el gesto activo e interpolar un frame más.
     Continue,
+    /// Continuar asentando la interpolación restante sin permitir nuevo *re-pinch*.
+    ContinueSettling,
     /// Finalizar limpiamente (`POINTER_FLAG_UP`) por inactividad (`gesture_timeout_ms`).
     EndTimeout,
     /// Finalizar limpiamente (`POINTER_FLAG_UP`) porque el usuario soltó el disparador.
@@ -253,7 +270,10 @@ impl GestureStateMachine {
     }
 
     pub const fn is_active(&self) -> bool {
-        matches!(self.phase, GesturePhase::Active)
+        matches!(
+            self.phase,
+            GesturePhase::Active | GesturePhase::Settling { .. }
+        )
     }
 
     #[cfg(test)]
@@ -300,23 +320,48 @@ impl GestureStateMachine {
             GesturePhase::Active => WheelDecision::Continue {
                 delta: sample.delta,
             },
+            GesturePhase::Settling { .. } => {
+                self.phase = GesturePhase::Active;
+                WheelDecision::Continue {
+                    delta: sample.delta,
+                }
+            }
         }
     }
 
     /// Procesa la liberación explícita del disparador (p. ej. al soltar `XButton`/`RMB`).
-    pub fn on_trigger_released(&mut self) -> bool {
-        if self.phase == GesturePhase::Active {
+    pub fn on_trigger_released_at(
+        &mut self,
+        now_ms: u64,
+        settle_window_ms: u64,
+    ) -> TriggerReleaseDecision {
+        match self.phase {
+            GesturePhase::Active => {
+                if settle_window_ms > 0 {
+                    self.phase = GesturePhase::Settling {
+                        deadline_ms: now_ms.saturating_add(settle_window_ms),
+                    };
+                    TriggerReleaseDecision::StartSettling
+                } else {
+                    self.phase = GesturePhase::Idle;
+                    TriggerReleaseDecision::EndNow
+                }
+            }
+            GesturePhase::Idle | GesturePhase::Settling { .. } => TriggerReleaseDecision::NoOp,
+        }
+    }
+
+    /// Cierra inmediatamente una fase de asentamiento cuando la física ya convergió.
+    pub fn finish_settling_now(&mut self) {
+        if matches!(self.phase, GesturePhase::Settling { .. }) {
             self.phase = GesturePhase::Idle;
-            true
-        } else {
-            false
         }
     }
 
     /// Procesa un evento externo de cancelación (clic de ratón, cambio de ventana, pausa o cierre).
-    /// Devuelve `true` si había un gesto activo que debe cancelarse.
+    /// Devuelve `true` si había un gesto activo o en asentamiento que debe cancelarse.
     pub fn on_external_cancel(&mut self) -> bool {
-        if self.phase == GesturePhase::Active {
+        if self.is_active() {
             self.phase = GesturePhase::Idle;
             true
         } else {
@@ -324,12 +369,14 @@ impl GestureStateMachine {
         }
     }
 
-    /// Evalúa condiciones de finalización en cada frame del hilo *worker*.
+    /// Evalúa condiciones de finalización o asentamiento en cada frame del hilo *worker*.
     pub fn on_tick(
         &mut self,
         now_ms: u64,
         trigger_held: bool,
         escape_pressed: bool,
+        settle_window_ms: u64,
+        has_pending_motion: bool,
     ) -> TickDecision {
         if self.phase == GesturePhase::Idle {
             return TickDecision::Idle;
@@ -340,17 +387,36 @@ impl GestureStateMachine {
             return TickDecision::CancelEscape;
         }
 
-        if !trigger_held {
-            self.phase = GesturePhase::Idle;
-            return TickDecision::EndTriggerReleased;
-        }
+        match self.phase {
+            GesturePhase::Idle => TickDecision::Idle,
+            GesturePhase::Settling { deadline_ms } => {
+                if !has_pending_motion || now_ms >= deadline_ms {
+                    self.phase = GesturePhase::Idle;
+                    TickDecision::EndTriggerReleased
+                } else {
+                    TickDecision::ContinueSettling
+                }
+            }
+            GesturePhase::Active => {
+                if !trigger_held {
+                    if has_pending_motion && settle_window_ms > 0 {
+                        self.phase = GesturePhase::Settling {
+                            deadline_ms: now_ms.saturating_add(settle_window_ms),
+                        };
+                        return TickDecision::ContinueSettling;
+                    }
+                    self.phase = GesturePhase::Idle;
+                    return TickDecision::EndTriggerReleased;
+                }
 
-        if now_ms.saturating_sub(self.last_wheel_ms) >= self.gesture_timeout_ms {
-            self.phase = GesturePhase::Idle;
-            return TickDecision::EndTimeout;
-        }
+                if now_ms.saturating_sub(self.last_wheel_ms) >= self.gesture_timeout_ms {
+                    self.phase = GesturePhase::Idle;
+                    return TickDecision::EndTimeout;
+                }
 
-        TickDecision::Continue
+                TickDecision::Continue
+            }
+        }
     }
 }
 
@@ -424,7 +490,10 @@ mod tests {
         let mut bm = ButtonTriggerMachine::new(5);
 
         // 1. Clic normal sin rueda: suprime DOWN y re-inyecta clic completo en UP.
-        assert_eq!(bm.on_button_down(100, 100), ButtonDownAction::SuppressPending);
+        assert_eq!(
+            bm.on_button_down(100, 100),
+            ButtonDownAction::SuppressPending
+        );
         assert_eq!(
             bm.on_button_up(MouseButton::XButton1),
             ButtonUpAction::ReinjectClick(MouseButton::XButton1)
@@ -432,7 +501,10 @@ mod tests {
         assert!(!bm.is_holding_for_zoom());
 
         // 2. Botón + Rueda: consume rueda y suprime UP sin navegar atrás ni abrir menú.
-        assert_eq!(bm.on_button_down(100, 100), ButtonDownAction::SuppressPending);
+        assert_eq!(
+            bm.on_button_down(100, 100),
+            ButtonDownAction::SuppressPending
+        );
         assert!(bm.on_wheel());
         assert!(bm.on_wheel());
         assert_eq!(
@@ -441,7 +513,10 @@ mod tests {
         );
 
         // 3. RMB + arrastre (> umbral) re-inyecta RBUTTONDOWN y deja pasar el resto.
-        assert_eq!(bm.on_button_down(200, 200), ButtonDownAction::SuppressPending);
+        assert_eq!(
+            bm.on_button_down(200, 200),
+            ButtonDownAction::SuppressPending
+        );
         assert_eq!(
             bm.on_mouse_move(MouseButton::Rmb, 202, 201),
             ButtonMoveAction::None
@@ -494,8 +569,14 @@ mod tests {
         );
         assert_eq!(d2, WheelDecision::Continue { delta: 120 });
 
-        assert_eq!(sm.on_tick(1250, true, false), TickDecision::Continue);
-        assert_eq!(sm.on_tick(1350, true, false), TickDecision::EndTimeout);
+        assert_eq!(
+            sm.on_tick(1250, true, false, 80, true),
+            TickDecision::Continue
+        );
+        assert_eq!(
+            sm.on_tick(1350, true, false, 80, true),
+            TickDecision::EndTimeout
+        );
         assert_eq!(sm.phase(), GesturePhase::Idle);
     }
 
@@ -512,7 +593,7 @@ mod tests {
             true,
         );
         assert_eq!(
-            sm.on_tick(120, false, false),
+            sm.on_tick(120, false, false, 80, false),
             TickDecision::EndTriggerReleased
         );
         assert!(!sm.is_active());
@@ -526,8 +607,79 @@ mod tests {
             },
             true,
         );
-        assert_eq!(sm.on_tick(210, true, true), TickDecision::CancelEscape);
+        assert_eq!(
+            sm.on_tick(210, true, true, 80, true),
+            TickDecision::CancelEscape
+        );
         assert!(!sm.is_active());
+    }
+
+    #[test]
+    fn settling_completes_on_convergence_deadline_or_reenters_active() {
+        let mut sm = GestureStateMachine::new(250);
+        sm.on_wheel(
+            100,
+            WheelSample {
+                delta: 120,
+                x: 300,
+                y: 300,
+            },
+            true,
+        );
+        assert_eq!(
+            sm.on_trigger_released_at(110, 60),
+            TriggerReleaseDecision::StartSettling
+        );
+        assert!(sm.is_active());
+        assert_eq!(
+            sm.on_tick(130, false, false, 60, true),
+            TickDecision::ContinueSettling
+        );
+        // Nueva rueda durante asentamiento reactiva el gesto.
+        assert_eq!(
+            sm.on_wheel(
+                140,
+                WheelSample {
+                    delta: 120,
+                    x: 300,
+                    y: 300,
+                },
+                true,
+            ),
+            WheelDecision::Continue { delta: 120 }
+        );
+        assert_eq!(sm.phase(), GesturePhase::Active);
+
+        // Soltar con movimiento pendiente y superar deadline cierra limpiamente.
+        assert_eq!(
+            sm.on_tick(150, false, false, 40, true),
+            TickDecision::ContinueSettling
+        );
+        assert_eq!(
+            sm.on_tick(190, false, false, 40, true),
+            TickDecision::EndTriggerReleased
+        );
+        assert_eq!(sm.phase(), GesturePhase::Idle);
+
+        // Escape durante asentamiento aborta de inmediato.
+        sm.on_wheel(
+            200,
+            WheelSample {
+                delta: 120,
+                x: 300,
+                y: 300,
+            },
+            true,
+        );
+        assert_eq!(
+            sm.on_trigger_released_at(210, 60),
+            TriggerReleaseDecision::StartSettling
+        );
+        assert_eq!(
+            sm.on_tick(220, false, true, 60, true),
+            TickDecision::CancelEscape
+        );
+        assert_eq!(sm.phase(), GesturePhase::Idle);
     }
 
     #[test]

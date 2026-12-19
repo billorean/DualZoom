@@ -5,6 +5,7 @@ pub mod hook;
 pub mod hotkey;
 pub mod injector;
 pub mod instance;
+pub mod integrity;
 pub mod locale;
 pub mod paths;
 pub mod settings_window;

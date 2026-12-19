@@ -38,6 +38,35 @@ impl Rect2i {
         self.bottom - self.top
     }
 
+    /// Calcula la intersección de dos rectángulos. Devuelve `None` si no se solapan.
+    pub const fn intersect(&self, other: Self) -> Option<Self> {
+        let left = if self.left > other.left {
+            self.left
+        } else {
+            other.left
+        };
+        let top = if self.top > other.top {
+            self.top
+        } else {
+            other.top
+        };
+        let right = if self.right < other.right {
+            self.right
+        } else {
+            other.right
+        };
+        let bottom = if self.bottom < other.bottom {
+            self.bottom
+        } else {
+            other.bottom
+        };
+        if right > left && bottom > top {
+            Some(Self::new(left, top, right, bottom))
+        } else {
+            None
+        }
+    }
+
     /// Restringe un punto dentro del rectángulo aplicando un margen interno.
     pub fn clamp_point(&self, pt: Point2i, margin: i32) -> Point2i {
         let min_x = self.left.saturating_add(margin);
@@ -102,9 +131,8 @@ pub fn symmetric_clamped_pair(
 const BASE_LOG_STEP_PER_NOTCH: f32 = 0.20;
 const WHEEL_DELTA_STANDARD: f32 = 120.0;
 const SNAP_EPSILON: f32 = 1e-4;
-/// Distancia logarítmica mínima pendiente más allá del límite del segmento para justificar un
-/// *re-pinch*. Evita abrir un segmento nuevo que apenas se mueva y pueda interpretarse como tap.
-const MIN_REPINCH_REMAINING_LOG: f32 = 0.08;
+/// Distancia logarítmica mínima pendiente para considerar que aún hay movimiento útil al soltar.
+const PENDING_MOTION_EPSILON: f32 = 0.005;
 
 /// Parámetros de física configurables del gesto de zoom.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -164,12 +192,14 @@ impl SurfaceGeometry {
         let margin = (8.0 * scale).round() as i32;
         let max_half = ((bounds.width().min(bounds.height()) / 2) - margin).max(20) as f32;
 
-        let max_span = (260.0 * scale).min(max_half).max(20.0);
+        let max_span = (280.0 * scale).min(max_half).max(20.0);
         let min_span = (28.0 * scale).min(max_span * 0.35).max(8.0);
-        let base_span = (90.0 * scale)
+        let base_span = (130.0 * scale)
+            .min(max_span * 0.55)
             .clamp(min_span + 6.0, (max_span - 6.0).max(min_span + 6.0))
             .min(max_span);
-        let touch_slop_span = (14.0 * scale).round().max(10.0) as i32;
+        let max_slop = ((max_span - base_span).min(base_span - min_span) * 0.5).max(4.0);
+        let touch_slop_span = (7.0 * scale).round().max(6.0).min(max_slop).round() as i32;
 
         Self {
             center: anchor,
@@ -191,7 +221,7 @@ impl SurfaceGeometry {
             base_span: 1350.0,
             min_span: 450.0,
             max_span: 2700.0,
-            touch_slop_span: 120,
+            touch_slop_span: 0,
         }
     }
 }
@@ -224,6 +254,7 @@ pub struct PinchPhysics {
     segment_origin_log: f32,
     min_segment_log: f32,
     max_segment_log: f32,
+    min_repinch_remaining_log: f32,
     base_span_i32: i32,
     last_sent_span: i32,
     segment_peak_span_delta: i32,
@@ -235,11 +266,23 @@ impl PinchPhysics {
     pub fn new(geometry: SurfaceGeometry, params: PhysicsParams) -> Self {
         let params = params.sanitized();
         let initial_span = geometry.base_span.round() as i32;
-        let initial_pair =
-            symmetric_clamped_pair(geometry.center, initial_span, geometry.bounds, geometry.margin);
+        let initial_pair = symmetric_clamped_pair(
+            geometry.center,
+            initial_span,
+            geometry.bounds,
+            geometry.margin,
+        );
 
         let min_segment_log = (geometry.min_span / geometry.base_span).max(0.05).ln();
         let max_segment_log = (geometry.max_span / geometry.base_span).max(1.05).ln();
+        let min_repinch_remaining_log = if geometry.touch_slop_span > 0 {
+            let slop_ratio = ((geometry.touch_slop_span as f32 + 1.5)
+                / geometry.base_span.max(1.0))
+            .clamp(0.0, 0.5);
+            (-(1.0 - slop_ratio).ln()).max(0.04)
+        } else {
+            0.04
+        };
 
         Self {
             params,
@@ -249,6 +292,7 @@ impl PinchPhysics {
             segment_origin_log: 0.0,
             min_segment_log,
             max_segment_log,
+            min_repinch_remaining_log,
             base_span_i32: initial_span,
             last_sent_span: initial_span,
             segment_peak_span_delta: 0,
@@ -273,6 +317,12 @@ impl PinchPhysics {
         self.segment_peak_span_delta >= self.geometry.touch_slop_span
     }
 
+    /// Indica si queda desplazamiento interpolado pendiente significativo en el segmento actual.
+    pub fn has_pending_motion(&self) -> bool {
+        !self.repinch_pending_begin
+            && (self.target_log - self.current_log).abs() >= PENDING_MOTION_EPSILON
+    }
+
     /// Acumula una muesca (o delta fraccional `< 120` en ruedas de alta resolución).
     pub fn apply_wheel_delta(&mut self, delta: i16) {
         if delta == 0 {
@@ -283,12 +333,20 @@ impl PinchPhysics {
         self.target_log += notches * BASE_LOG_STEP_PER_NOTCH * self.params.sensitivity;
     }
 
-    /// Avanza la simulación un paso de `dt_ms` milisegundos y devuelve la acción a inyectar.
+    /// Avanza la simulación un paso de `dt_ms` milisegundos permitiendo *re-pinch* automático.
     pub fn step(&mut self, dt_ms: f32) -> PhysicsAction {
+        self.step_with_options(dt_ms, true)
+    }
+
+    /// Avanza la simulación un paso de `dt_ms` milisegundos. Durante la fase de asentamiento
+    /// (`allow_repinch = false`) se detiene limpiamente en el borde del segmento sin reabrir dedos.
+    pub fn step_with_options(&mut self, dt_ms: f32, allow_repinch: bool) -> PhysicsAction {
         if self.repinch_pending_begin {
-            // Si el usuario dejó de desplazarse o revirtió antes de reabrir contactos, no abrir
+            // Si el usuario dejó de desplazarse, revirtió o ya soltó el disparador, no abrir
             // un nuevo segmento innecesario que pudiera provocar un tap fantasma.
-            if (self.target_log - self.current_log).abs() < MIN_REPINCH_REMAINING_LOG {
+            if !allow_repinch
+                || (self.target_log - self.current_log).abs() < self.min_repinch_remaining_log
+            {
                 self.target_log = self.current_log;
                 return PhysicsAction::NoChange;
             }
@@ -351,9 +409,9 @@ impl PinchPhysics {
                 .max((edge_span - self.base_span_i32).abs());
             self.last_pair = edge_pair;
 
-            // Solo dispara re-pinch si realmente queda recorrido relevante más allá del límite;
-            // de lo contrario se detiene limpiamente en el borde sin reabrir un segmento mínimo.
-            if remaining_beyond_edge >= MIN_REPINCH_REMAINING_LOG {
+            // Solo dispara re-pinch si realmente queda recorrido relevante más allá del límite
+            // y estamos aún con el disparador activo.
+            if allow_repinch && remaining_beyond_edge >= self.min_repinch_remaining_log {
                 self.last_sent_span = edge_span;
                 self.repinch_pending_begin = true;
                 return PhysicsAction::RepinchEnd(edge_pair.0, edge_pair.1);
@@ -474,7 +532,10 @@ mod tests {
                 updates += 1;
             }
         }
-        assert!(updates >= 3, "debe emitir varios frames suaves, no un salto único");
+        assert!(
+            updates >= 3,
+            "debe emitir varios frames suaves, no un salto único"
+        );
         assert_eq!(phys.step(8.0), PhysicsAction::NoChange);
     }
 
@@ -520,11 +581,8 @@ mod tests {
 
     #[test]
     fn continuous_zoom_triggers_two_phase_repinch_and_stays_in_bounds() {
-        let geom = SurfaceGeometry::for_touch(
-            Point2i::new(150, 150),
-            Rect2i::new(0, 0, 300, 300),
-            1.0,
-        );
+        let geom =
+            SurfaceGeometry::for_touch(Point2i::new(150, 150), Rect2i::new(0, 0, 300, 300), 1.0);
         let mut phys = PinchPhysics::new(
             geom,
             PhysicsParams {
@@ -564,14 +622,22 @@ mod tests {
                 }
             }
         }
-        assert!(repinch_ends >= 1, "debe disparar al menos un re-pinch continuo");
-        assert_eq!(repinch_ends, repinch_begins, "cada RepinchEnd debe ir seguido de RepinchBegin");
+        assert!(
+            repinch_ends >= 1,
+            "debe disparar al menos un re-pinch continuo"
+        );
+        assert_eq!(
+            repinch_ends, repinch_begins,
+            "cada RepinchEnd debe ir seguido de RepinchBegin"
+        );
     }
 
     #[test]
     fn dpi_scaling_scales_touch_spans_proportionally() {
-        let g100 = SurfaceGeometry::for_touch(Point2i::new(960, 540), Rect2i::new(0, 0, 1920, 1080), 1.0);
-        let g150 = SurfaceGeometry::for_touch(Point2i::new(1440, 900), Rect2i::new(0, 0, 2880, 1800), 1.5);
+        let g100 =
+            SurfaceGeometry::for_touch(Point2i::new(960, 540), Rect2i::new(0, 0, 1920, 1080), 1.0);
+        let g150 =
+            SurfaceGeometry::for_touch(Point2i::new(1440, 900), Rect2i::new(0, 0, 2880, 1800), 1.5);
         assert!((g150.base_span / g100.base_span - 1.5).abs() < 0.05);
         assert!((g150.min_span / g100.min_span - 1.5).abs() < 0.05);
         assert!((g150.max_span / g100.max_span - 1.5).abs() < 0.05);
@@ -619,5 +685,109 @@ mod tests {
             let _ = phys.step(8.0);
         }
         assert!(phys.has_exceeded_touch_slop());
+    }
+
+    #[test]
+    fn rect_intersect_handles_overlap_and_disjoint() {
+        let mon = Rect2i::new(0, 0, 1920, 1080);
+        let partial = Rect2i::new(1500, 100, 2200, 900);
+        assert_eq!(
+            mon.intersect(partial),
+            Some(Rect2i::new(1500, 100, 1920, 900))
+        );
+
+        let outside = Rect2i::new(2000, 0, 2500, 800);
+        assert_eq!(mon.intersect(outside), None);
+
+        let neg_mon = Rect2i::new(-1920, 0, 0, 1080);
+        let crossing = Rect2i::new(-500, 200, 500, 800);
+        assert_eq!(
+            neg_mon.intersect(crossing),
+            Some(Rect2i::new(-500, 200, 0, 800))
+        );
+    }
+
+    #[test]
+    fn low_sensitivity_single_notch_exceeds_touch_slop_in_both_directions() {
+        for scale in [1.0f32, 1.5f32] {
+            let w = (1920.0 * scale) as i32;
+            let h = (1080.0 * scale) as i32;
+            let geom = SurfaceGeometry::for_touch(
+                Point2i::new(w / 2, h / 2),
+                Rect2i::new(0, 0, w, h),
+                scale,
+            );
+            for sens in [0.3f32, 0.5f32] {
+                for delta in [120i16, -120i16] {
+                    let mut phys = PinchPhysics::new(
+                        geom,
+                        PhysicsParams {
+                            sensitivity: sens,
+                            smoothing_ms: 80,
+                            invert_zoom: false,
+                        },
+                    );
+                    phys.apply_wheel_delta(delta);
+                    for _ in 0..30 {
+                        let _ = phys.step(8.0);
+                    }
+                    assert!(
+                        phys.has_exceeded_touch_slop(),
+                        "scale={scale}, sens={sens}, delta={delta} debe superar touch_slop={}",
+                        geom.touch_slop_span
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn touchpad_geometry_has_zero_touch_slop_and_dynamic_repinch_exceeds_touch_slop() {
+        let tp_geom = SurfaceGeometry::for_touchpad(
+            Point2i::new(5000, 3000),
+            Rect2i::new(0, 0, 10_000, 6000),
+        );
+        assert_eq!(tp_geom.touch_slop_span, 0);
+
+        let touch_geom = default_touch_geometry();
+        let mut phys = PinchPhysics::new(
+            touch_geom,
+            PhysicsParams {
+                sensitivity: 1.0,
+                smoothing_ms: 0,
+                invert_zoom: false,
+            },
+        );
+        phys.target_log = phys.max_segment_log + phys.min_repinch_remaining_log + 0.005;
+        let first = phys.step(8.0);
+        assert!(matches!(first, PhysicsAction::RepinchEnd(_, _)));
+        let second = phys.step(8.0);
+        assert!(matches!(second, PhysicsAction::RepinchBegin(_, _)));
+        let _ = phys.step(8.0);
+        assert!(phys.has_exceeded_touch_slop());
+    }
+
+    #[test]
+    fn step_without_repinch_stops_cleanly_at_segment_edge() {
+        let geom =
+            SurfaceGeometry::for_touch(Point2i::new(150, 150), Rect2i::new(0, 0, 300, 300), 1.0);
+        let mut phys = PinchPhysics::new(
+            geom,
+            PhysicsParams {
+                sensitivity: 2.0,
+                smoothing_ms: 40,
+                invert_zoom: false,
+            },
+        );
+        phys.apply_wheel_delta(600);
+        for _ in 0..40 {
+            let action = phys.step_with_options(8.0, false);
+            assert!(
+                !matches!(action, PhysicsAction::RepinchEnd(_, _)),
+                "no debe iniciar re-pinch durante el asentamiento"
+            );
+        }
+        assert!(!phys.is_waiting_repinch_begin());
+        assert!(!phys.has_pending_motion());
     }
 }

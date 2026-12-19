@@ -2,6 +2,25 @@
 
 Todos los cambios relevantes de **DualZoom** se documentan en este archivo.
 
+## [1.0.0] — 2026-12-19
+
+### Corregido
+* **Bypass automático de ventanas elevadas (UIPI):** `WH_MOUSE_LL` ahora omite automáticamente ventanas con mayor nivel de integridad o procesos protegidos (`ERROR_ACCESS_DENIED`) incluso con `excluded_apps` vacío, evitando bloquear clics o rueda en apps ejecutadas como Administrador. `--diagnose` reporta correctamente `uipi_blocked=true` ante `ERROR_ACCESS_DENIED`.
+* **Cancelación por `touch_slop_span` y *re-pinch* dinámico:** la guarda anti-tap aplica únicamente a `PT_TOUCH` (en `PT_TOUCHPAD` el gesto siempre finaliza con `UP`), se ajustó la geometría táctil para funcionar con sensibilidades bajas (`0.3`–`0.5`) en ambos sentidos y el umbral de *re-pinch* se deriva dinámicamente de la geometría.
+* **Doble clic en la bandeja del sistema:** se reservó `WM_RBUTTONUP | WM_CONTEXTMENU` para el menú contextual (con **Configuración...** en negrita como acción por defecto), dejando `WM_LBUTTONDBLCLK` libre para abrir Configuración y `WM_MBUTTONUP` para pausar/reanudar.
+* **Geometría de ventanas hijas en `PT_TOUCH`:** `target_client_rect_at` normaliza al ancestro raíz (`GA_ROOT`), intersecta el área cliente con el monitor activo y aplica respaldo al área de trabajo en ventanas demasiado pequeñas.
+* **Compatibilidad MSRV `1.85`:** se reemplazó `is_multiple_of(4)` (Rust 1.87) por `% 4 != 0` en `build.rs`.
+* **Sincronización de `autostart`:** al crear `config.ini` por primera vez, se inicializa `autostart` con el estado real del Registro (`HKCU\...\Run`).
+
+### Mejorado
+* **Asentamiento breve al soltar el disparador:** nueva fase `Settling` acotada (`min(smoothing_ms, 90 ms)`) para completar giros rápidos sin cortes abruptos, preservando la cancelación inmediata ante `Esc`, clic, cambio de ventana, bloqueo o pausa.
+* **Retroalimentación de `pause_hotkey`:** el menú de bandeja muestra el atajo solo si se registró correctamente; guardar un atajo en conflicto desde Configuración muestra una advertencia y `--diagnose` prueba el registro real.
+* **Segunda instancia con respuesta visual:** ejecutar DualZoom nuevamente (sin `--minimized`) cuando ya corre en segundo plano abre o enfoca la ventana de Configuración vía `WM_APP_SHOW_SETTINGS`.
+* **Ventana de Configuración y `config.ini`:** se asignó `IDC_ARROW` como cursor de clase, se añadió manejo de `WM_DPICHANGED` con `AdjustWindowRectExForDpi` y se localizaron los comentarios generados en `config.ini` según el idioma activo.
+* **Consistencia interna y CLI en inglés:** `WorkerHandle::active_backend()` usa `Arc<AtomicU8>` actualizado tras recargas en caliente; toda la salida CLI (`--help`, `--version`, `--diagnose`, errores de argumentos y trazas `--verbose`) está en inglés uniforme; `TouchpadInjector::end` conserva `POINTER_FLAG_CONFIDENCE` con respaldo automático a `POINTER_FLAG_UP` (verificado en Windows 11 26H2).
+* **CI, metadatos y distribución:** `build.rs` genera `version.h` desde `Cargo.toml` para sincronizar `assets/dualzoom.rc`; `.github/workflows/release.yml` añade `cargo fmt --check`, `cargo clippy -D warnings`, validación de `FileVersion`/`ProductVersion` en `x64` y `arm64`, permisos mínimos con job `release` separado y paquetes portables `.zip` en `SHA256SUMS.txt`.
+* **Limpieza del repositorio:** se eliminó `scripts/generate_icons.py` y la carpeta vacía `scripts/`.
+
 ## [1.0.0-rc.1] — 2026-12-19 (Pre-release)
 
 ### Añadido

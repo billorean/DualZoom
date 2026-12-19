@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::core::filter::AppFilter;
+use crate::core::i18n::Lang;
 use crate::core::physics::PhysicsParams;
 
 /// Disparador configurable para iniciar el gesto de zoom con la rueda del ratón.
@@ -442,54 +443,108 @@ impl Config {
         (cfg, warnings)
     }
 
-    /// Genera el contenido comentado de `config.ini` a partir de la configuración actual.
+    /// Genera el contenido comentado de `config.ini` en el idioma indicado.
+    pub fn to_ini_string_for_lang(&self, lang: Lang) -> String {
+        match lang {
+            Lang::Es => format!(
+                "# DualZoom - Trackpad pinch-to-zoom for your mouse\n\
+                 # Guarda este archivo y recarga la configuración desde el menú de bandeja.\n\
+                 \n\
+                 [general]\n\
+                 # auto | es | en\n\
+                 language = {language}\n\
+                 autostart = {autostart}\n\
+                 # Atajo global para pausar/reanudar (vacío para desactivar)\n\
+                 pause_hotkey = {pause_hotkey}\n\
+                 \n\
+                 [zoom]\n\
+                 # alt (Alt izquierdo) | xbutton1 | xbutton2 | rmb | ctrl_shift\n\
+                 trigger = {trigger}\n\
+                 # auto (PT_TOUCHPAD en Win11 24H2+, respaldo a PT_TOUCH) | touchpad | touch\n\
+                 backend = {backend}\n\
+                 # Intensidad del pellizco por muesca (0.1 a 5.0)\n\
+                 sensitivity = {sensitivity:.2}\n\
+                 # Suavizado exponencial en milisegundos (0 a 500)\n\
+                 smoothing_ms = {smoothing_ms}\n\
+                 # Espera tras la última muesca antes de liberar contactos (50 a 2000 ms)\n\
+                 gesture_timeout_ms = {gesture_timeout_ms}\n\
+                 invert_zoom = {invert_zoom}\n\
+                 \n\
+                 [apps]\n\
+                 # Ejecutables separados por comas donde DualZoom se desactiva automáticamente\n\
+                 excluded_apps = {excluded_apps}\n\
+                 # Reservado para v1.x+: apps que usarán micro-deltas Ctrl+WM_MOUSEWHEEL\n\
+                 fallback_apps = {fallback_apps}\n\
+                 \n\
+                 [updates]\n\
+                 # Planificado para v1.x+: verificación pasiva de nuevas versiones en GitHub\n\
+                 check_updates = {check_updates}\n",
+                language = self.language,
+                autostart = self.autostart,
+                pause_hotkey = self.pause_hotkey,
+                trigger = self.trigger,
+                backend = self.backend,
+                sensitivity = self.sensitivity,
+                smoothing_ms = self.smoothing_ms,
+                gesture_timeout_ms = self.gesture_timeout_ms,
+                invert_zoom = self.invert_zoom,
+                excluded_apps = self.excluded_apps.to_list_string(),
+                fallback_apps = self.fallback_apps.to_list_string(),
+                check_updates = self.check_updates,
+            ),
+            Lang::En => format!(
+                "# DualZoom - Trackpad pinch-to-zoom for your mouse\n\
+                 # Save this file and reload configuration from the tray menu.\n\
+                 \n\
+                 [general]\n\
+                 # auto | es | en\n\
+                 language = {language}\n\
+                 autostart = {autostart}\n\
+                 # Global hotkey to pause/resume (leave empty to disable)\n\
+                 pause_hotkey = {pause_hotkey}\n\
+                 \n\
+                 [zoom]\n\
+                 # alt (Left Alt) | xbutton1 | xbutton2 | rmb | ctrl_shift\n\
+                 trigger = {trigger}\n\
+                 # auto (PT_TOUCHPAD on Win11 24H2+, fallback to PT_TOUCH) | touchpad | touch\n\
+                 backend = {backend}\n\
+                 # Pinch strength per wheel notch (0.1 to 5.0)\n\
+                 sensitivity = {sensitivity:.2}\n\
+                 # Exponential smoothing in milliseconds (0 to 500)\n\
+                 smoothing_ms = {smoothing_ms}\n\
+                 # Delay after the last wheel notch before releasing contacts (50 to 2000 ms)\n\
+                 gesture_timeout_ms = {gesture_timeout_ms}\n\
+                 invert_zoom = {invert_zoom}\n\
+                 \n\
+                 [apps]\n\
+                 # Comma-separated executables where DualZoom disables capture automatically\n\
+                 excluded_apps = {excluded_apps}\n\
+                 # Reserved for v1.x+: apps that will use Ctrl+WM_MOUSEWHEEL micro-deltas\n\
+                 fallback_apps = {fallback_apps}\n\
+                 \n\
+                 [updates]\n\
+                 # Planned for v1.x+: passive GitHub Releases update check\n\
+                 check_updates = {check_updates}\n",
+                language = self.language,
+                autostart = self.autostart,
+                pause_hotkey = self.pause_hotkey,
+                trigger = self.trigger,
+                backend = self.backend,
+                sensitivity = self.sensitivity,
+                smoothing_ms = self.smoothing_ms,
+                gesture_timeout_ms = self.gesture_timeout_ms,
+                invert_zoom = self.invert_zoom,
+                excluded_apps = self.excluded_apps.to_list_string(),
+                fallback_apps = self.fallback_apps.to_list_string(),
+                check_updates = self.check_updates,
+            ),
+        }
+    }
+
+    /// Genera el contenido comentado de `config.ini` en inglés por defecto.
+    #[cfg(test)]
     pub fn to_ini_string(&self) -> String {
-        format!(
-            "# DualZoom - Trackpad pinch-to-zoom for your mouse\n\
-             # Guarda este archivo y recarga la configuración desde el menú de bandeja.\n\
-             \n\
-             [general]\n\
-             # auto | es | en\n\
-             language = {language}\n\
-             autostart = {autostart}\n\
-             # Atajo global para pausar/reanudar (vacío para desactivar)\n\
-             pause_hotkey = {pause_hotkey}\n\
-             \n\
-             [zoom]\n\
-             # alt (Alt izquierdo) | xbutton1 | xbutton2 | rmb | ctrl_shift\n\
-             trigger = {trigger}\n\
-             # auto (PT_TOUCHPAD en Win11 24H2+, fallback a PT_TOUCH) | touchpad | touch\n\
-             backend = {backend}\n\
-             # Intensidad del pellizco por muesca (0.1 a 5.0)\n\
-             sensitivity = {sensitivity:.2}\n\
-             # Suavizado exponencial en milisegundos (0 a 500)\n\
-             smoothing_ms = {smoothing_ms}\n\
-             # Espera tras la última muesca antes de liberar contactos (50 a 2000 ms)\n\
-             gesture_timeout_ms = {gesture_timeout_ms}\n\
-             invert_zoom = {invert_zoom}\n\
-             \n\
-             [apps]\n\
-             # Ejecutables separados por comas donde DualZoom se desactiva automáticamente\n\
-             excluded_apps = {excluded_apps}\n\
-             # Reservado para v1.x+: apps que usarán micro-deltas Ctrl+WM_MOUSEWHEEL\n\
-             fallback_apps = {fallback_apps}\n\
-             \n\
-             [updates]\n\
-             # Planificado para v1.x+: verificación pasiva de nuevas versiones en GitHub\n\
-             check_updates = {check_updates}\n",
-            language = self.language,
-            autostart = self.autostart,
-            pause_hotkey = self.pause_hotkey,
-            trigger = self.trigger,
-            backend = self.backend,
-            sensitivity = self.sensitivity,
-            smoothing_ms = self.smoothing_ms,
-            gesture_timeout_ms = self.gesture_timeout_ms,
-            invert_zoom = self.invert_zoom,
-            excluded_apps = self.excluded_apps.to_list_string(),
-            fallback_apps = self.fallback_apps.to_list_string(),
-            check_updates = self.check_updates,
-        )
+        self.to_ini_string_for_lang(Lang::En)
     }
 }
 
@@ -519,9 +574,18 @@ mod tests {
     #[test]
     fn default_config_roundtrips_without_warnings() {
         let default_cfg = Config::default();
-        let ini = default_cfg.to_ini_string();
-        let (parsed, warnings) = Config::parse_ini(&ini);
-        assert!(warnings.is_empty(), "warnings inesperados: {warnings:?}");
+        for lang in [Lang::En, Lang::Es] {
+            let ini = default_cfg.to_ini_string_for_lang(lang);
+            let (parsed, warnings) = Config::parse_ini(&ini);
+            assert!(
+                warnings.is_empty(),
+                "warnings inesperados para {lang:?}: {warnings:?}"
+            );
+            assert_eq!(parsed, default_cfg);
+        }
+        let ini_default = default_cfg.to_ini_string();
+        let (parsed, warnings) = Config::parse_ini(&ini_default);
+        assert!(warnings.is_empty());
         assert_eq!(parsed, default_cfg);
     }
 

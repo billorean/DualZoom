@@ -7,7 +7,7 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, WindowFromPoint,
+    GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, WindowFromPoint,
 };
 
 use super::WinError;
@@ -106,8 +106,9 @@ pub fn monitor_metrics_at(pt: Point2i) -> Result<MonitorMetrics, WinError> {
     })
 }
 
-/// Devuelve el área cliente en coordenadas de pantalla de la ventana situada bajo `pt`, si es válida.
-pub fn target_client_rect_at(pt: Point2i) -> Option<Rect2i> {
+/// Devuelve el área cliente en coordenadas de pantalla de la ventana raíz situada bajo `pt`,
+/// intersectada con el monitor activo para evitar coordenadas fuera de pantalla y tamaños colapsados.
+pub fn target_client_rect_at(pt: Point2i, metrics: Option<MonitorMetrics>) -> Option<Rect2i> {
     let win_pt = POINT { x: pt.x, y: pt.y };
     // SAFETY: `WindowFromPoint` acepta cualquier coordenada 2D y devuelve un HWND o nulo.
     let hwnd = unsafe { WindowFromPoint(win_pt) };
@@ -115,14 +116,18 @@ pub fn target_client_rect_at(pt: Point2i) -> Option<Rect2i> {
         return None;
     }
 
+    // SAFETY: `hwnd` no es nulo y `GA_ROOT` normaliza controles hijos a la ventana principal.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let target = if root.is_null() { hwnd } else { root };
+
     let mut client = RECT {
         left: 0,
         top: 0,
         right: 0,
         bottom: 0,
     };
-    // SAFETY: `hwnd` no es nulo y `client` es un puntero válido a `RECT`.
-    if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+    // SAFETY: `target` no es nulo y `client` es un puntero válido a `RECT`.
+    if unsafe { GetClientRect(target, &mut client) } == 0 {
         return None;
     }
 
@@ -135,15 +140,21 @@ pub fn target_client_rect_at(pt: Point2i) -> Option<Rect2i> {
         y: client.bottom,
     };
 
-    // SAFETY: `hwnd` es válido y ambos punteros `POINT` son válidos.
-    let ok_tl = unsafe { ClientToScreen(hwnd, &mut top_left) };
-    let ok_br = unsafe { ClientToScreen(hwnd, &mut bottom_right) };
+    // SAFETY: `target` es válido y ambos punteros `POINT` son válidos.
+    let ok_tl = unsafe { ClientToScreen(target, &mut top_left) };
+    let ok_br = unsafe { ClientToScreen(target, &mut bottom_right) };
     if ok_tl == 0 || ok_br == 0 {
         return None;
     }
 
-    let rect = Rect2i::new(top_left.x, top_left.y, bottom_right.x, bottom_right.y);
-    if rect.width() >= 32 && rect.height() >= 32 {
+    let mut rect = Rect2i::new(top_left.x, top_left.y, bottom_right.x, bottom_right.y);
+    if let Some(m) = metrics {
+        rect = rect.intersect(m.monitor_rect)?;
+    }
+
+    let scale = metrics.map_or(1.0, |m| m.scale_factor());
+    let min_dim = (160.0 * scale).round() as i32;
+    if rect.width() >= min_dim && rect.height() >= min_dim {
         Some(rect)
     } else {
         None
