@@ -19,10 +19,34 @@ use crate::core::i18n::Lang;
 
 const APP_DIR_NAME: &str = "DualZoom";
 const CONFIG_FILE_NAME: &str = "config.ini";
+const PORTABLE_MARKER_FILES: &[&str] = &["portable", "portable.txt"];
 
-/// Resultado de cargar (o inicializar por primera vez) `%APPDATA%\DualZoom\config.ini`.
+/// Modo de almacenamiento de configuración resuelto al arranque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigMode {
+    /// Modo instalado estándar (`%APPDATA%\DualZoom\config.ini`).
+    Installed,
+    /// Modo portable (`config.ini` en la misma carpeta que `dualzoom.exe`).
+    Portable,
+}
+
+impl ConfigMode {
+    pub const fn is_portable(self) -> bool {
+        matches!(self, Self::Portable)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::Portable => "portable",
+        }
+    }
+}
+
+/// Resultado de cargar (o inicializar por primera vez) `config.ini`.
 #[derive(Debug)]
 pub struct LoadedConfig {
+    pub mode: ConfigMode,
     pub path: PathBuf,
     pub config: Config,
     pub warnings: Vec<ConfigWarning>,
@@ -68,18 +92,74 @@ fn known_folder_path(folder_id: &GUID, ctx: &'static str) -> Result<PathBuf, Win
     Ok(PathBuf::from(OsString::from_wide(wide)))
 }
 
-/// Devuelve `%APPDATA%\DualZoom` mediante `SHGetKnownFolderPath(FOLDERID_RoamingAppData)`.
-pub fn config_dir() -> Result<PathBuf, WinError> {
-    Ok(known_folder_path(
+fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+fn is_portable_dir(dir: &Path) -> bool {
+    if dir.join(CONFIG_FILE_NAME).is_file() {
+        return true;
+    }
+    PORTABLE_MARKER_FILES
+        .iter()
+        .any(|marker| dir.join(marker).is_file())
+}
+
+fn resolve_config_location_in(
+    exe_dir: Option<&Path>,
+    roaming_app_dir: &Path,
+) -> (ConfigMode, PathBuf) {
+    if let Some(dir) = exe_dir {
+        if is_portable_dir(dir) {
+            return (ConfigMode::Portable, dir.join(CONFIG_FILE_NAME));
+        }
+    }
+    (
+        ConfigMode::Installed,
+        roaming_app_dir.join(CONFIG_FILE_NAME),
+    )
+}
+
+/// Indica si DualZoom está ejecutándose en modo portable (archivo marcador `portable` o
+/// `config.ini` presente junto a `dualzoom.exe`).
+pub fn config_mode() -> ConfigMode {
+    if current_exe_dir().as_deref().is_some_and(is_portable_dir) {
+        ConfigMode::Portable
+    } else {
+        ConfigMode::Installed
+    }
+}
+
+/// Resuelve el modo (`portable` o `installed`) y la ruta efectiva de `config.ini`.
+pub fn config_location() -> Result<(ConfigMode, PathBuf), WinError> {
+    if let Some(dir) = current_exe_dir() {
+        if is_portable_dir(&dir) {
+            return Ok((ConfigMode::Portable, dir.join(CONFIG_FILE_NAME)));
+        }
+    }
+    let roaming_dir = known_folder_path(
         &FOLDERID_RoamingAppData,
         "SHGetKnownFolderPath(RoamingAppData)",
     )?
-    .join(APP_DIR_NAME))
+    .join(APP_DIR_NAME);
+    Ok(resolve_config_location_in(None, &roaming_dir))
 }
 
-/// Devuelve `%APPDATA%\DualZoom\config.ini`.
+/// Devuelve el directorio activo de configuración (`%APPDATA%\DualZoom` o la carpeta del `.exe`
+/// en modo portable).
+pub fn config_dir() -> Result<PathBuf, WinError> {
+    let (_, file_path) = config_location()?;
+    Ok(file_path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf))
+}
+
+/// Devuelve la ruta efectiva de `config.ini` (`%APPDATA%\DualZoom\config.ini` o junto al `.exe`
+/// en modo portable).
 pub fn config_file_path() -> Result<PathBuf, WinError> {
-    Ok(config_dir()?.join(CONFIG_FILE_NAME))
+    Ok(config_location()?.1)
 }
 
 /// Devuelve el directorio de instalación por usuario (`%LocalAppData%\Programs\DualZoom`).
@@ -110,20 +190,26 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Carga `%APPDATA%\DualZoom\config.ini`. Si no existe, crea el directorio y escribe el archivo
-/// comentado con los valores por defecto (sincronizando `autostart` con el estado real del Registro).
+/// Carga `config.ini` (desde la carpeta del ejecutable en modo portable o desde
+/// `%APPDATA%\DualZoom\config.ini` en modo instalado). Si no existe, lo crea con comentarios
+/// y valores por defecto.
 pub fn load_or_create_config() -> Result<LoadedConfig, String> {
-    let path = config_file_path().map_err(|e| format!("Failed to resolve %APPDATA%: {e}"))?;
+    let (mode, path) =
+        config_location().map_err(|e| format!("Failed to resolve configuration path: {e}"))?;
 
     if !path.exists() {
         let default_cfg = Config {
-            autostart: autostart::is_enabled(),
+            autostart: match mode {
+                ConfigMode::Installed => autostart::is_enabled(),
+                ConfigMode::Portable => false,
+            },
             ..Config::default()
         };
         let lang = Lang::resolve(default_cfg.language, locale::detect_system_lang());
         let ini_text = default_cfg.to_ini_string_for_lang(lang);
         write_file_atomic(&path, &ini_text)?;
         return Ok(LoadedConfig {
+            mode,
             path,
             config: default_cfg,
             warnings: Vec::new(),
@@ -136,6 +222,7 @@ pub fn load_or_create_config() -> Result<LoadedConfig, String> {
     let (config, warnings) = Config::parse_ini(&raw);
 
     Ok(LoadedConfig {
+        mode,
         path,
         config,
         warnings,
@@ -143,16 +230,18 @@ pub fn load_or_create_config() -> Result<LoadedConfig, String> {
     })
 }
 
-/// Guarda `config` en `%APPDATA%\DualZoom\config.ini`, creando el directorio si no existe.
+/// Guarda `config` en la ruta activa de `config.ini`, creando el directorio si no existe.
 pub fn save_config(config: &Config) -> Result<(), String> {
-    let path = config_file_path().map_err(|e| format!("Failed to resolve %APPDATA%: {e}"))?;
+    let path =
+        config_file_path().map_err(|e| format!("Failed to resolve configuration path: {e}"))?;
     let lang = Lang::resolve(config.language, locale::detect_system_lang());
     write_file_atomic(&path, &config.to_ini_string_for_lang(lang))
 }
 
 /// Actualiza la línea `autostart = true|false` en `config.ini` preservando comentarios y formato.
 pub fn update_autostart_setting(enabled: bool) -> Result<(), String> {
-    let path = config_file_path().map_err(|e| format!("Failed to resolve %APPDATA%: {e}"))?;
+    let path =
+        config_file_path().map_err(|e| format!("Failed to resolve configuration path: {e}"))?;
     let content = match fs::read_to_string(&path) {
         Ok(c) => c,
         Err(_) => {
@@ -227,6 +316,43 @@ mod tests {
         let install =
             local_install_dir().expect("debe resolver %LocalAppData%\\Programs\\DualZoom");
         assert!(install.ends_with(PathBuf::from("Programs").join("DualZoom")));
+    }
+
+    #[test]
+    fn portable_mode_detects_marker_or_local_ini_without_affecting_installed_mode() {
+        let base = std::env::temp_dir().join(format!("dualzoom_paths_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let roaming = base.join("roaming").join("DualZoom");
+        let exe_installed = base.join("exe_installed");
+        let exe_marker = base.join("exe_marker");
+        let exe_marker_txt = base.join("exe_marker_txt");
+        let exe_local_ini = base.join("exe_local_ini");
+        for dir in [&exe_installed, &exe_marker, &exe_marker_txt, &exe_local_ini] {
+            fs::create_dir_all(dir).expect("debe crear carpeta temporal");
+        }
+        fs::write(exe_marker.join("portable"), "").expect("debe crear marcador portable");
+        fs::write(exe_marker_txt.join("portable.txt"), "").expect("debe crear portable.txt");
+        fs::write(exe_local_ini.join("config.ini"), "[general]\n")
+            .expect("debe crear config.ini local");
+
+        assert_eq!(
+            resolve_config_location_in(Some(&exe_installed), &roaming),
+            (ConfigMode::Installed, roaming.join("config.ini"))
+        );
+        assert_eq!(
+            resolve_config_location_in(Some(&exe_marker), &roaming),
+            (ConfigMode::Portable, exe_marker.join("config.ini"))
+        );
+        assert_eq!(
+            resolve_config_location_in(Some(&exe_marker_txt), &roaming),
+            (ConfigMode::Portable, exe_marker_txt.join("config.ini"))
+        );
+        assert_eq!(
+            resolve_config_location_in(Some(&exe_local_ini), &roaming),
+            (ConfigMode::Portable, exe_local_ini.join("config.ini"))
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -80,8 +80,13 @@ pub fn run() -> ExitCode {
     }
 
     let sys_lang = locale::detect_system_lang();
+    let mode = paths::config_mode();
     println!("OS language:  {}", sys_lang.code());
-    println!("Autostart:    {} (HKCU\\...\\Run)", autostart::is_enabled());
+    println!("Mode:         {}", mode.as_str());
+    println!(
+        "Autostart:    {} (HKCU\\...\\Run)",
+        autostart::is_enabled_for_mode(mode.is_portable())
+    );
 
     let mut excluded_filter = None;
     match paths::load_or_create_config() {
@@ -108,11 +113,12 @@ pub fn run() -> ExitCode {
                 loaded.config.invert_zoom,
             );
             println!(
-                "UI:           language={} (effective={}), autostart={}, pause_hotkey='{}'",
+                "UI:           language={} (effective={}), autostart={}, pause_hotkey='{}', show_osd={}",
                 loaded.config.language,
                 effective_lang.code(),
                 loaded.config.autostart,
-                loaded.config.pause_hotkey
+                loaded.config.pause_hotkey,
+                loaded.config.show_osd
             );
             println!(
                 "Pause hotkey: {}",

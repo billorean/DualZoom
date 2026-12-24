@@ -7,6 +7,7 @@ pub mod injector;
 pub mod instance;
 pub mod integrity;
 pub mod locale;
+pub mod osd;
 pub mod paths;
 pub mod settings_window;
 pub mod tray;

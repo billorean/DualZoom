@@ -2,6 +2,17 @@
 
 Todos los cambios relevantes de **DualZoom** se documentan en este archivo.
 
+## [1.1.0] — 2026-12-23
+
+### Añadido
+* **Indicador en pantalla (OSD) al pausar o reanudar:** ventana flotante nativa Win32 (*layered*, *topmost*, no activable y *click-through*) con pill oscuro antialiasing (`#181818`), borde sutil (`#3F3F3F`), punto de estado (`#2D8CFF` activo / `#8C8C8C` pausado), tipografía `Segoe UI` escalada por DPI en el monitor bajo el cursor y desvanecimiento suave tras 1050 ms. Muestra `DualZoom Activo` / `DualZoom Pausado` (o `DualZoom Active` / `DualZoom Paused` en inglés) al alternar mediante atajo global, clic medio en bandeja o menú contextual.
+* **Control de OSD en Configuración y `config.ini`:** nueva clave `show_osd = true` bajo `[general]` (retrocompatible con archivos `config.ini` de `v1.0.x`) y casilla **Mostrar OSD al pausar/reanudar** en la ventana de Configuración (`500 × 506` px lógicos).
+* **Modo portable real:** cuando existe un archivo marcador `portable` (`portable.txt`) o un `config.ini` junto a `dualzoom.exe`, DualZoom lee y guarda `config.ini` en esa misma carpeta en lugar de `%APPDATA%\DualZoom\config.ini`, evita heredar o modificar entradas de autoinicio ajenas en `HKCU\...\Run` cuando `autostart = false`, e informa el modo activo (`portable` / `installed`) en `--diagnose` y `--verbose`.
+
+### Mejorado
+* **Empaquetado portable:** `.github/workflows/release.yml` incluye el archivo marcador `portable` dentro de `DualZoom-<versión>-<arch>-portable.zip` para que los paquetes portables funcionen sin tocar `%APPDATA%` desde el primer arranque.
+* **Mensajes de error de guardado:** el aviso al fallar la escritura de `config.ini` muestra la ruta real de la carpeta de configuración activa (portable o `%APPDATA%\DualZoom`).
+
 ## [1.0.1] — 2026-12-19
 
 ### Corregido

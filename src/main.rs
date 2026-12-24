@@ -174,8 +174,16 @@ fn run_windows(opts: RunOptions) -> ExitCode {
             "=== DualZoom {} - Trackpad pinch-to-zoom for your mouse ===",
             env!("CARGO_PKG_VERSION")
         );
-        println!("Config:      {}", loaded.path.display());
-        println!("UI language: {}", host.active_lang().code());
+        println!(
+            "Config:      {} ({})",
+            loaded.path.display(),
+            loaded.mode.as_str()
+        );
+        println!(
+            "UI language: {} | OSD: {}",
+            host.active_lang().code(),
+            loaded.config.show_osd
+        );
         println!("Backend:     {}", host.active_backend());
         println!(
             "Trigger:     {} | sensitivity={:.2} | smoothing_ms={} | timeout_ms={}",
@@ -184,7 +192,10 @@ fn run_windows(opts: RunOptions) -> ExitCode {
             loaded.config.smoothing_ms,
             loaded.config.gesture_timeout_ms
         );
-        println!("Autostart:   {}", autostart::is_enabled());
+        println!(
+            "Autostart:   {}",
+            autostart::is_enabled_for_mode(loaded.mode.is_portable())
+        );
         println!("Minimized:   {}", opts.minimized);
     }
 

@@ -80,6 +80,7 @@ jobs:
             Copy-Item "LICENSE" (Join-Path $stage "LICENSE")
             Copy-Item "README.md" (Join-Path $stage "README.md")
             Copy-Item "README.es.md" (Join-Path $stage "README.es.md")
+            Set-Content -Path (Join-Path $stage "portable") -Value "# Presence of this file enables DualZoom portable mode (config.ini is stored next to dualzoom.exe)." -Encoding ASCII
             $zipPath = "dist\DualZoom-$ver-$($pair.Arch)-portable.zip"
             Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
             Remove-Item -Recurse -Force $stage

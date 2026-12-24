@@ -34,7 +34,8 @@ use super::dpi;
 use super::hook::{self, MouseHook};
 use super::hotkey::{PAUSE_HOTKEY_ID, PauseHotkey};
 use super::locale;
-use super::paths;
+use super::osd::OsdWindow;
+use super::paths::{self, ConfigMode};
 use super::settings_window::{self, WM_APP_SETTINGS_SAVED};
 use super::window_watch::{self, WindowWatcher};
 use super::worker::{WorkerConfig, WorkerHandle};
@@ -326,16 +327,18 @@ impl Drop for PopupMenuGuard {
 /// Estado interno propietario de todos los subsistemas en ejecución.
 ///
 /// El orden de campos garantiza la secuencia de `Drop` segura:
-/// `_mouse_hook` → `_window_watcher` → `worker` → `pause_hotkey` → `icons`.
+/// `_mouse_hook` → `_window_watcher` → `worker` → `pause_hotkey` → `osd` → `icons`.
 struct AppState {
     _mouse_hook: MouseHook,
     _window_watcher: Option<WindowWatcher>,
     worker: WorkerHandle,
     pause_hotkey: Option<PauseHotkey>,
+    osd: OsdWindow,
     icons: TrayIcons,
     hwnd: HWND,
     taskbar_created_msg: u32,
     config: Config,
+    config_mode: ConfigMode,
     backend_override: Option<BackendSetting>,
     verbose: bool,
     lang: Lang,
@@ -414,6 +417,14 @@ impl AppState {
     fn on_toggle_pause(&mut self) {
         let now_paused = hook::toggle_paused();
         self.refresh_tray_icon();
+        if self.config.show_osd {
+            let label = if now_paused {
+                self.strings().osd_paused
+            } else {
+                self.strings().osd_active
+            };
+            self.osd.show(label, !now_paused);
+        }
         if self.verbose {
             println!(
                 "[tray] Status: {}",
@@ -428,8 +439,12 @@ impl AppState {
             return ReloadOutcome::Err { lang: self.lang };
         };
 
+        self.config_mode = loaded.mode;
         self.config = loaded.config;
         self.lang = Lang::resolve(self.config.language, locale::detect_system_lang());
+        if !self.config.show_osd {
+            self.osd.hide();
+        }
 
         window_watch::set_excluded_apps(self.config.excluded_apps.clone());
         hook::set_active_trigger(self.config.trigger);
@@ -456,8 +471,8 @@ impl AppState {
             }
         }
 
-        // Sincronizar entrada de autoinicio en Registro con config.ini.
-        let _ = autostart::set_enabled(self.config.autostart);
+        // Sincronizar entrada de autoinicio en Registro con config.ini respetando modo portable.
+        let _ = autostart::sync_for_mode(self.config_mode.is_portable(), self.config.autostart);
 
         self.refresh_tray_icon();
         ReloadOutcome::Ok {
@@ -471,8 +486,9 @@ impl AppState {
     }
 
     fn on_toggle_autostart(&mut self) -> Option<bool> {
-        let new_state = !autostart::is_enabled();
-        if autostart::set_enabled(new_state).is_ok() {
+        let portable = self.config_mode.is_portable();
+        let new_state = !autostart::is_enabled_for_mode(portable);
+        if autostart::sync_for_mode(portable, new_state).is_ok() {
             self.config.autostart = new_state;
             let _ = paths::update_autostart_setting(new_state);
             Some(new_state)
@@ -540,7 +556,7 @@ impl AppState {
         append_menu_item(menu.0, MF_STRING, IDM_OPEN_CONFIG, s.menu_open_config);
         append_menu_separator(menu.0);
 
-        let auto_flags = if autostart::is_enabled() {
+        let auto_flags = if autostart::is_enabled_for_mode(self.config_mode.is_portable()) {
             MF_STRING | MF_CHECKED
         } else {
             MF_STRING | MF_UNCHECKED
@@ -639,14 +655,10 @@ impl TrayHost {
         // SAFETY: `RegisterWindowMessageW` acepta cualquier cadena UTF-16 terminada en nulo.
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
 
-        // Sincronizar autostart inicial con config.ini (actualiza rutas movidas y limpia si false).
-        if config.autostart {
-            if !autostart::is_pointing_to_current_exe() {
-                let _ = autostart::set_enabled(true);
-            }
-        } else if autostart::is_enabled() {
-            let _ = autostart::set_enabled(false);
-        }
+        // Sincronizar autostart inicial con config.ini (en modo portable con `autostart = false`
+        // nunca toca el Registro de Windows).
+        let config_mode = paths::config_mode();
+        let _ = autostart::sync_for_mode(config_mode.is_portable(), config.autostart);
 
         let pause_hotkey = match ParsedHotkey::parse(&config.pause_hotkey) {
             Ok(Some(hk)) => match PauseHotkey::register(hwnd, hk) {
@@ -691,15 +703,18 @@ impl TrayHost {
 
         let lang = Lang::resolve(config.language, locale::detect_system_lang());
         let tray_icon_px = tray_icon_size_for_window(hwnd);
+        let osd = OsdWindow::new(hinstance);
         let mut inner = AppState {
             _mouse_hook: mouse_hook,
             _window_watcher: window_watcher,
             worker,
             pause_hotkey,
+            osd,
             icons: TrayIcons::load_for_px(tray_icon_px),
             hwnd,
             taskbar_created_msg,
             config,
+            config_mode,
             backend_override,
             verbose,
             lang,

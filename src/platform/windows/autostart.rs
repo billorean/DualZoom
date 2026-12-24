@@ -156,3 +156,30 @@ pub fn set_enabled(enabled: bool) -> Result<(), WinError> {
 
     Ok(())
 }
+
+/// Comprueba si el autoinicio está activo para el modo actual.
+/// En modo portable solo devuelve `true` si la entrada del Registro apunta a este ejecutable.
+pub fn is_enabled_for_mode(portable: bool) -> bool {
+    if portable {
+        is_pointing_to_current_exe()
+    } else {
+        is_enabled()
+    }
+}
+
+/// Sincroniza el Registro con `enabled` respetando el modo portable (en modo portable con
+/// `enabled == false` no modifica el Registro a menos que la entrada apunte a este ejecutable).
+pub fn sync_for_mode(portable: bool, enabled: bool) -> Result<(), WinError> {
+    if enabled {
+        if !is_pointing_to_current_exe() {
+            set_enabled(true)?;
+        }
+    } else if portable {
+        if is_pointing_to_current_exe() {
+            set_enabled(false)?;
+        }
+    } else if is_enabled() {
+        set_enabled(false)?;
+    }
+    Ok(())
+}

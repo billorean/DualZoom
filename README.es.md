@@ -17,8 +17,8 @@ DualZoom es una utilidad de escritorio open source para Windows que replica el z
   * En **Windows 11 24H2+**, usa `CreateSyntheticPointerDevice2` (`PT_TOUCHPAD` con `SDCO_TOUCHPAD_GESTURE_ONLY`), emulando un Precision Touchpad nativo.
   * En **Windows 10 (1809+) y Windows 11 < 24H2**, usa automáticamente `CreateSyntheticPointerDevice` (`PT_TOUCH`) como respaldo.
 * **Exclusión de aplicaciones (`excluded_apps`):** Desactiva la captura automáticamente cuando el cursor está sobre los ejecutables indicados (por defecto `acad.exe, blender.exe, sketchup.exe`).
-* **Bandeja del sistema y configuración nativa:** Funciona de forma discreta en la bandeja con íconos adaptados a tema claro/oscuro, escalado DPI y estado activo/pausado, menú con clic derecho, doble clic para abrir la ventana nativa de configuración, clic medio para pausar/reanudar, recarga en caliente de `config.ini`, autoinicio por usuario (`HKCU\...\Run`) e interfaz en español e inglés con autodetección del idioma de Windows.
-* **Modo diagnóstico (`--diagnose`):** Reporta versión real de Windows, nivel de integridad/UIPI, DPI del monitor, disponibilidad de motores y configuración efectiva.
+* **Bandeja del sistema, OSD y configuración nativa:** Funciona de forma discreta en la bandeja con íconos adaptados a tema claro/oscuro, escalado DPI y estado activo/pausado, indicador flotante en pantalla (OSD) opcional al pausar o reanudar, menú con clic derecho, doble clic para abrir la ventana nativa de configuración, clic medio para pausar/reanudar, recarga en caliente de `config.ini`, autoinicio por usuario (`HKCU\...\Run`) e interfaz en español e inglés con autodetección del idioma de Windows.
+* **Modo diagnóstico (`--diagnose`):** Reporta versión real de Windows, modo de almacenamiento (`installed` / `portable`), nivel de integridad/UIPI, DPI del monitor, disponibilidad de motores y configuración efectiva.
 
 ---
 
@@ -30,19 +30,20 @@ DualZoom se instala **por usuario** en `%LocalAppData%\Programs\DualZoom`, sin r
 2. Ejecuta el instalador. Tu configuración se guarda en `%APPDATA%\DualZoom\config.ini`.
 3. Al desinstalar se eliminan el ejecutable, el acceso directo y la entrada de autoinicio en el Registro.
 
-También se publican paquetes portables (`DualZoom-<versión>-x64-portable.zip` y `arm64-portable.zip`) junto con `SHA256SUMS.txt`.
+También se publican paquetes portables (`DualZoom-<versión>-x64-portable.zip` y `arm64-portable.zip`) junto con `SHA256SUMS.txt`. Incluyen un archivo marcador `portable` junto a `dualzoom.exe` para almacenar `config.ini` en la misma carpeta en lugar de `%APPDATA%\DualZoom` (extráelo en una carpeta con permisos de escritura; el Registro no se modifica salvo que actives explícitamente *Iniciar con Windows*).
 
 ---
 
 ## Configuración
 
-Puedes ajustar DualZoom desde el menú de bandeja (**Configuración...**) o editando directamente `%APPDATA%\DualZoom\config.ini` y seleccionando **Recargar configuración**.
+Puedes ajustar DualZoom desde el menú de bandeja (**Configuración...**) o editando directamente `config.ini` (`%APPDATA%\DualZoom\config.ini`, o junto a `dualzoom.exe` en modo portable) y seleccionando **Recargar configuración**.
 
 ```ini
 [general]
 language = auto                # auto | es | en
 autostart = false
 pause_hotkey = Ctrl+Alt+Z      # vacío para desactivar
+show_osd = true                # indicador en pantalla al pausar/reanudar
 
 [zoom]
 trigger = alt                  # alt (Alt izquierdo) | xbutton1 | xbutton2 | rmb | ctrl_shift
@@ -112,7 +113,7 @@ cargo build --release
 Para generar el instalador por usuario localmente (requiere [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
 
 ```powershell
-iscc /DMyAppVersion=1.0.0 /DMyArch=x64 installer\dualzoom.iss
+iscc /DMyAppVersion=1.1.0 /DMyArch=x64 installer\dualzoom.iss
 ```
 
 ---

@@ -74,6 +74,7 @@ const IDC_EXCLUDED_APPS: i32 = 208;
 const IDC_LANGUAGE: i32 = 209;
 const IDC_AUTOSTART: i32 = 210;
 const IDC_BTN_RESET: i32 = 211;
+const IDC_SHOW_OSD: i32 = 212;
 
 const SS_CENTERIMAGE: u32 = 0x0200;
 const BN_CLICKED: usize = 0;
@@ -81,7 +82,7 @@ const EM_SETSEL: u32 = 0x00B1;
 const EM_SETRECT: u32 = 0x00B3;
 const VK_A: WPARAM = 0x41;
 const LOGICAL_CLIENT_W: i32 = 500;
-const LOGICAL_CLIENT_H: i32 = 474;
+const LOGICAL_CLIENT_H: i32 = 506;
 const SETTINGS_WND_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -332,7 +333,8 @@ pub fn open_or_focus(owner_hwnd: HWND, current: &Config, lang: Lang) {
     let controls = build_controls(hwnd, hinstance, font.0, strings, scale);
 
     let mut initial_cfg = current.clone();
-    initial_cfg.autostart = super::autostart::is_enabled();
+    initial_cfg.autostart =
+        super::autostart::is_enabled_for_mode(paths::config_mode().is_portable());
     populate_controls(hwnd, &initial_cfg);
 
     let state = Box::new(SettingsWndState {
@@ -366,7 +368,7 @@ fn build_controls(
     scale: f32,
 ) -> Vec<(HWND, Rect2i)> {
     let s = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
-    let mut layout = Vec::with_capacity(24);
+    let mut layout = Vec::with_capacity(26);
     let mut record = |ctrl: HWND, x: i32, y: i32, w: i32, h: i32| {
         if !ctrl.is_null() {
             layout.push((ctrl, Rect2i::new(x, y, x + w, y + h)));
@@ -564,7 +566,22 @@ fn build_controls(
     record(ctrl, field_x, y, field_w, row_h);
     y += step_y;
 
-    // 8. Apps excluidas (etiqueta arriba + cuadro multilínea a ancho completo con word wrap)
+    // 8. Indicador OSD al pausar/reanudar
+    let ctrl = create_checkbox(
+        hwnd,
+        hinstance,
+        hfont,
+        IDC_SHOW_OSD,
+        strings.settings_show_osd,
+        s(field_x),
+        s(y),
+        s(field_w),
+        s(row_h),
+    );
+    record(ctrl, field_x, y, field_w, row_h);
+    y += step_y;
+
+    // 9. Apps excluidas (etiqueta arriba + cuadro multilínea a ancho completo con word wrap)
     let excl_lbl_h = 20;
     let excl_edit_h = 80;
     let lbl = create_label_wrapped(
@@ -713,6 +730,7 @@ fn populate_controls(hwnd: HWND, cfg: &Config) {
     set_control_text(hwnd, IDC_TIMEOUT, &cfg.gesture_timeout_ms.to_string());
     set_checkbox(hwnd, IDC_INVERT, cfg.invert_zoom);
     set_control_text(hwnd, IDC_PAUSE_HOTKEY, &cfg.pause_hotkey);
+    set_checkbox(hwnd, IDC_SHOW_OSD, cfg.show_osd);
     set_control_text(hwnd, IDC_EXCLUDED_APPS, &cfg.excluded_apps.to_list_string());
 
     let lang_idx = match cfg.language {
@@ -832,12 +850,14 @@ fn handle_save(hwnd: HWND, ctx: SaveContext) {
 
     let excluded_raw = get_control_text(hwnd, IDC_EXCLUDED_APPS);
     let invert_zoom = get_checkbox(hwnd, IDC_INVERT);
+    let show_osd = get_checkbox(hwnd, IDC_SHOW_OSD);
     let autostart_enabled = get_checkbox(hwnd, IDC_AUTOSTART);
 
     let updated = Config {
         language,
         autostart: autostart_enabled,
         pause_hotkey,
+        show_osd,
         trigger,
         backend,
         sensitivity: sens,
@@ -850,11 +870,11 @@ fn handle_save(hwnd: HWND, ctx: SaveContext) {
     };
 
     if let Err(_err) = paths::save_config(&updated) {
-        show_warning(
-            hwnd,
-            strings.settings_validation_title,
-            strings.settings_save_error,
-        );
+        let msg = match paths::config_dir() {
+            Ok(dir) => format!("{}\n\n{}", strings.settings_save_error, dir.display()),
+            Err(_) => strings.settings_save_error.to_string(),
+        };
+        show_warning(hwnd, strings.settings_validation_title, &msg);
         return;
     }
 

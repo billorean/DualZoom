@@ -247,6 +247,7 @@ pub struct Config {
     pub language: LanguageSetting,
     pub autostart: bool,
     pub pause_hotkey: String,
+    pub show_osd: bool,
     pub trigger: TriggerKind,
     pub backend: BackendSetting,
     pub sensitivity: f32,
@@ -264,6 +265,7 @@ impl Default for Config {
             language: LanguageSetting::Auto,
             autostart: false,
             pause_hotkey: "Ctrl+Alt+Z".to_string(),
+            show_osd: true,
             trigger: TriggerKind::Alt,
             backend: BackendSetting::Auto,
             sensitivity: 1.0,
@@ -344,6 +346,13 @@ impl Config {
                 ("general" | "hotkeys" | "", "pause_hotkey") => {
                     cfg.pause_hotkey = val.to_string();
                 }
+                ("general" | "", "show_osd") => match parse_bool(val) {
+                    Some(v) => cfg.show_osd = v,
+                    None => warnings.push(ConfigWarning {
+                        line: line_no,
+                        message: format!("invalid value for show_osd='{val}'"),
+                    }),
+                },
                 ("zoom" | "", "trigger") => match TriggerKind::parse(val) {
                     Some(v) => cfg.trigger = v,
                     None => warnings.push(ConfigWarning {
@@ -458,6 +467,8 @@ impl Config {
                  autostart = {autostart}\n\
                  # Atajo global para pausar/reanudar (vacío para desactivar)\n\
                  pause_hotkey = {pause_hotkey}\n\
+                 # Mostrar indicador en pantalla (OSD) al pausar o reanudar\n\
+                 show_osd = {show_osd}\n\
                  \n\
                  [zoom]\n\
                  # alt (Alt izquierdo) | xbutton1 | xbutton2 | rmb | ctrl_shift\n\
@@ -484,6 +495,7 @@ impl Config {
                 language = self.language,
                 autostart = self.autostart,
                 pause_hotkey = self.pause_hotkey,
+                show_osd = self.show_osd,
                 trigger = self.trigger,
                 backend = self.backend,
                 sensitivity = self.sensitivity,
@@ -504,6 +516,8 @@ impl Config {
                  autostart = {autostart}\n\
                  # Global hotkey to pause/resume (leave empty to disable)\n\
                  pause_hotkey = {pause_hotkey}\n\
+                 # Show on-screen indicator (OSD) when pausing or resuming\n\
+                 show_osd = {show_osd}\n\
                  \n\
                  [zoom]\n\
                  # alt (Left Alt) | xbutton1 | xbutton2 | rmb | ctrl_shift\n\
@@ -530,6 +544,7 @@ impl Config {
                 language = self.language,
                 autostart = self.autostart,
                 pause_hotkey = self.pause_hotkey,
+                show_osd = self.show_osd,
                 trigger = self.trigger,
                 backend = self.backend,
                 sensitivity = self.sensitivity,
@@ -599,6 +614,7 @@ mod tests {
             language = ES\n\
             autostart = true # activar al inicio\n\
             pause_hotkey = Ctrl+Shift+P\n\
+            show_osd = false\n\
             \n\
             [zoom]\n\
             trigger = xbutton1\n\
@@ -618,6 +634,7 @@ mod tests {
         assert_eq!(cfg.language, LanguageSetting::Es);
         assert!(cfg.autostart);
         assert_eq!(cfg.pause_hotkey, "Ctrl+Shift+P");
+        assert!(!cfg.show_osd);
         assert_eq!(cfg.trigger, TriggerKind::XButton1);
         assert_eq!(cfg.backend, BackendSetting::Touchpad);
         assert_eq!(cfg.sensitivity, 5.0);
@@ -641,6 +658,14 @@ mod tests {
         assert_eq!(LanguageSetting::parse("en-ca"), Some(LanguageSetting::En));
         assert_eq!(LanguageSetting::parse("en-AU"), Some(LanguageSetting::En));
         assert_eq!(LanguageSetting::parse("fr-FR"), None);
+    }
+
+    #[test]
+    fn v1_0_ini_without_show_osd_defaults_to_enabled() {
+        let legacy = "[general]\nlanguage = es\nautostart = false\npause_hotkey = Ctrl+Alt+Z\n";
+        let (cfg, warnings) = Config::parse_ini(legacy);
+        assert!(warnings.is_empty());
+        assert!(cfg.show_osd);
     }
 
     #[test]

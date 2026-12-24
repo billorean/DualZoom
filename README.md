@@ -17,8 +17,8 @@ DualZoom is an open-source Windows desktop utility that replicates the smooth op
   * On **Windows 11 24H2+**, DualZoom uses `CreateSyntheticPointerDevice2` (`PT_TOUCHPAD` with `SDCO_TOUCHPAD_GESTURE_ONLY`), emulating a real Precision Touchpad.
   * On **Windows 10 (1809+) and Windows 11 < 24H2**, DualZoom automatically falls back to `CreateSyntheticPointerDevice` (`PT_TOUCH`).
 * **Application exclusions (`excluded_apps`):** Disables capture automatically when hovering over listed executables (defaults include `acad.exe, blender.exe, sketchup.exe`).
-* **System tray & native settings:** Runs quietly in the system tray with light/dark theme-aware and DPI-aware icons (showing active vs. paused state), right-click menu, double-click to open native settings, middle-click to pause/resume, hot-reloadable configuration, autostart (`HKCU\...\Run`), and embedded English/Spanish UI with automatic OS language detection.
-* **Diagnostic mode (`--diagnose`):** Reports Windows version, process integrity/UIPI state, active monitor DPI, backend availability, and effective configuration.
+* **System tray, OSD & native settings:** Runs quietly in the system tray with light/dark theme-aware and DPI-aware icons (showing active vs. paused state), optional click-through on-screen indicator (OSD) when pausing or resuming, right-click menu, double-click to open native settings, middle-click to pause/resume, hot-reloadable configuration, autostart (`HKCU\...\Run`), and embedded English/Spanish UI with automatic OS language detection.
+* **Diagnostic mode (`--diagnose`):** Reports Windows version, storage mode (`installed` / `portable`), process integrity/UIPI state, active monitor DPI, backend availability, and effective configuration.
 
 ---
 
@@ -30,19 +30,20 @@ DualZoom installs **per user** into `%LocalAppData%\Programs\DualZoom` without r
 2. Run the installer. Your settings are stored in `%APPDATA%\DualZoom\config.ini`.
 3. Uninstalling removes the binary, Start Menu shortcut, and autostart registry entry cleanly.
 
-Portable archives (`DualZoom-<version>-x64-portable.zip` and `arm64-portable.zip`) are also published alongside `SHA256SUMS.txt`.
+Portable archives (`DualZoom-<version>-x64-portable.zip` and `arm64-portable.zip`) are also published alongside `SHA256SUMS.txt`. They include a `portable` marker file next to `dualzoom.exe` so `config.ini` is stored in the same folder instead of `%APPDATA%\DualZoom` (extract to a writable user folder; the Registry is not modified unless you explicitly enable *Start with Windows*).
 
 ---
 
 ## Configuration
 
-You can configure DualZoom either from the tray menu (**Settings...**) or by editing `%APPDATA%\DualZoom\config.ini` directly and clicking **Reload configuration**.
+You can configure DualZoom either from the tray menu (**Settings...**) or by editing `config.ini` (`%APPDATA%\DualZoom\config.ini`, or next to `dualzoom.exe` in portable mode) directly and clicking **Reload configuration**.
 
 ```ini
 [general]
 language = auto                # auto | es | en
 autostart = false
 pause_hotkey = Ctrl+Alt+Z      # leave empty to disable
+show_osd = true                # on-screen indicator on pause/resume
 
 [zoom]
 trigger = alt                  # alt (Left Alt) | xbutton1 | xbutton2 | rmb | ctrl_shift
@@ -112,7 +113,7 @@ cargo build --release
 To build the per-user installer locally (requires [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
 
 ```powershell
-iscc /DMyAppVersion=1.0.0 /DMyArch=x64 installer\dualzoom.iss
+iscc /DMyAppVersion=1.1.0 /DMyArch=x64 installer\dualzoom.iss
 ```
 
 ---

@@ -5,11 +5,11 @@
 ;   iscc /DMyAppVersion=1.0.0 /DMyArch=arm64 /DMyExePath=..\target\aarch64-pc-windows-msvc\release\dualzoom.exe dualzoom.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+  #define MyAppVersion "1.1.0"
 #endif
 
 #ifndef MyNumericVersion
-  #define MyNumericVersion "1.0.1.0"
+  #define MyNumericVersion "1.1.0.0"
 #endif
 
 #ifndef MyArch
